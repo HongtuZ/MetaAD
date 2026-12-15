@@ -83,6 +83,8 @@ packages.find.include = [ "lead*", "slurm*" ]
 packages.find.exclude = [ "data*", "outputs*", "3rd_party*", "common*", "tests*" ]
 
 [tool.uv]
+# ray 2.61 drops Python 3.10 wheels (cp311/cp312 only); stay on 2.60.1 for our 3.10 env.
+constraint-dependencies = [ "ray<2.61" ]
 sources.torch = [ { index = "pytorch-cu128" } ]
 sources.torchvision = [ { index = "pytorch-cu128" } ]
 index = [ { name = "pytorch-cu128", url = "https://download.pytorch.org/whl/cu128", explicit = true } ]

@@ -80,3 +80,6 @@ core.*
 /*.sh
 /*.sif
 !/setup.py
+
+checkpoints/
+outputs/
