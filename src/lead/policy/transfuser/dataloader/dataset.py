@@ -26,14 +26,17 @@ from lead.log_reader.scene_loader import SceneLoader
 from lead.policy.transfuser.dataloader import route_smoothing
 from lead.policy.transfuser.dataloader.features import (
     build_camera_features,
+    build_driving_history,
     build_lidar_raster,
     build_radar_features,
+    history_spec,
 )
 from lead.policy.transfuser.dataloader.label_builders import (
     build_depth_target,
     build_labels,
 )
 from lead.policy.transfuser.dataloader.sample import (
+    SCENE_LABELS,
     TransfuserOutputs,
     TransfuserTrainingSample,
 )
@@ -209,6 +212,20 @@ class TransfuserDataset(AbstractPolicyDataset):
                 builds=self._build_meta_features,
             ),
         }
+        if config.driving_history_length:
+            # Two disjoint windows supply a positive pair even when a batch
+            # contains only one anchor from each log.
+            num_windows = 2
+            parts["driving_history"] = SamplePart(
+                reads=history_spec(
+                    config, num_windows * config.driving_history_length, use_radars
+                ),
+                builds=partial(
+                    build_driving_history,
+                    lead_config=lead_config,
+                    num_windows=num_windows,
+                ),
+            )
         if use_radars:
             parts["radar_features"] = SamplePart(
                 reads=SceneLoadingSpec(radar_tick_ages=anchor_only),
@@ -286,6 +303,21 @@ class TransfuserDataset(AbstractPolicyDataset):
             "scenario_type_dir": str(scene_data.log_metadata.split).split("/")[-1],
             "town": scene_data.log_metadata.location,
         }
+
+        config = self.lead_config.policy.transfuser
+        if config.driving_history_length and config.meta_use_scene_context:
+            # Privileged annotations are supervision only. Missing labels are masked.
+            meta_entries["scene_targets"] = np.asarray(
+                [driving_meta.get(key, -1) for key in SCENE_LABELS],
+                dtype=np.float32,
+            )
+            # scenario_type_id below can refer to an earlier, completed event.
+            active = driving_meta.get("current_active_scenario_type")
+            meta_entries["active_scenario_id"] = (
+                constants.SCENARIO_TYPES.index(active)
+                if active is not None and active != "NA"
+                else -1
+            )
 
         for meta_key in _VERBATIM_DRIVING_META_KEYS:
             if meta_key == "vehicle_door_side" and driving_meta.get(meta_key) is None:

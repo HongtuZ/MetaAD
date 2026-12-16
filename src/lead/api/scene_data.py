@@ -30,6 +30,21 @@ class RigPerturbation:
 
 
 @dataclass
+class DrivingStep:
+    """A completed tick in the driver's view, shared by logs and online driving."""
+
+    speed: float
+    # Previous, current and next navigation points.
+    target_points: tuple[
+        jt.Float[npt.NDArray, " 2"],
+        jt.Float[npt.NDArray, " 2"],
+        jt.Float[npt.NDArray, " 2"],
+    ]
+    # Steering, throttle and brake applied at this tick.
+    action: tuple[float, float, float]
+
+
+@dataclass
 class SceneData:
     """One tick of raw driving data in the ego view frame.
 
@@ -102,6 +117,8 @@ class SceneData:
     # from the anchor; None where the scene lacks the iteration.
     future_driving_metas: dict[int, DrivingMeta | None] | None = None
     future_ego_states: dict[int, EgoStateSE3 | None] | None = None
+    # Oldest first, excluding the anchor. Empty at the beginning of a drive.
+    driving_history: tuple[DrivingStep, ...] = ()
 
     @property
     def is_privileged(self) -> bool:

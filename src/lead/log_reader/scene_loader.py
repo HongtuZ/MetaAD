@@ -13,7 +13,7 @@ import numpy as np
 import numpy.typing as npt
 from py123d.api.scene.scene_api import SceneAPI
 from py123d.api.scene.scene_filter import SceneFilter
-from py123d.datatypes import CustomModality, Lidar, ModalityType
+from py123d.datatypes import CustomModality, EgoStateSE3, Lidar, ModalityType
 from py123d.datatypes.sensors.base_camera import Camera, CameraID
 from py123d.datatypes.sensors.lidar import LidarID
 from py123d.datatypes.sensors.radar import Radar, RadarID
@@ -29,10 +29,11 @@ from lead.api.py123d_log_api import (
     ordered_target_points,
     se3_matrix_to_localized_pose,
 )
-from lead.api.scene_data import RigPerturbation, SceneData
+from lead.api.scene_data import DrivingStep, RigPerturbation, SceneData
 from lead.api.scene_loading_spec import SceneLoadingSpec
 from lead.common import geometry
 from lead.log_reader import view_geometry
+from lead.log_reader.carla_decoding import carla_forward_speed
 from lead.log_reader.scene_index import (
     PerturbatedViewPairing,
     get_perturbated_view_pairing,
@@ -66,6 +67,7 @@ class SceneLoader:
         read_depth_cameras: bool = True,
         read_map_api: bool = True,
         camera_ids: list[CameraID] | None = None,
+        history_spec: SceneLoadingSpec | None = None,
     ) -> None:
         """Enumerate the scenes both views provide.
 
@@ -87,6 +89,7 @@ class SceneLoader:
             read_semantic_cameras: Whether to read the semantic and instance cameras.
             read_depth_cameras: Whether to read the depth cameras.
             read_map_api: Whether to read the map API.
+            history_spec: Additional history streams for the default read.
             camera_ids: Cameras to read, in stitch order; None reads every
                 camera the log provides, in LEAD index order.
         """
@@ -117,6 +120,10 @@ class SceneLoader:
             read_semantic_cameras=read_semantic_cameras,
             read_map_api=read_map_api,
         )
+        if history_spec is not None:
+            self._default_loading_spec = SceneLoadingSpec.union(
+                [self._default_loading_spec, history_spec],
+            )
         self._requested_camera_ids = camera_ids
 
         self.scenes: Sequence[SceneAPI] = get_scenes(
@@ -252,19 +259,26 @@ class SceneLoader:
         # Dense over every age any modality of this read touches: the sweep
         # alignment indexes it by the sweeps' own tick ages, so a gap there
         # silently drops a sweep.
-        past_ego_positions, past_ego_yaws = self._read_past_ego_motion(
-            scene,
-            driving_meta,
-            num_ticks=1
-            + max(
-                (
-                    *loading_spec.ego_pose_tick_ages,
-                    *loading_spec.lidar_tick_ages,
-                    *loading_spec.radar_tick_ages,
-                    *loading_spec.rgb_tick_ages,
-                ),
-                default=0,
+        history_length = loading_spec.driving_history_length
+        pose_age = max(
+            (
+                *loading_spec.ego_pose_tick_ages,
+                *loading_spec.lidar_tick_ages,
+                *loading_spec.radar_tick_ages,
+                *loading_spec.rgb_tick_ages,
             ),
+            default=0,
+        )
+        past_metas = self._read_past_metas(scene, max(pose_age, history_length))
+        past_ego_positions, past_ego_yaws = self._past_ego_motion(
+            past_metas,
+            driving_meta,
+            pose_age + 1,
+        )
+        driving_history = (
+            self._driving_history(resolved_view, past_metas, history_length)
+            if history_length
+            else ()
         )
 
         future_iterations = list(loading_spec.future_iterations)
@@ -289,6 +303,7 @@ class SceneLoader:
             past_ego_yaws=past_ego_yaws,
             rig_perturbation=resolved_view.rig_perturbation,
             driving_meta=driving_meta,
+            driving_history=driving_history,
             future_driving_metas=(
                 self.read_future_driving_metas(scene_index, future_iterations)
                 if future_iterations
@@ -621,57 +636,88 @@ class SceneLoader:
             rigs[age] = [typing.cast("Camera", camera) for camera in rig]
         return rigs
 
-    def _read_past_ego_motion(
+    def _read_past_metas(
         self,
         scene: SceneAPI,
-        driving_meta: DrivingMeta,
-        num_ticks: int,
-    ) -> tuple[jt.Float[npt.NDArray, "t 2"], jt.Float[npt.NDArray, " t"]]:
-        """Localized ego pose history over the past window, in the anchor's frame.
-
-        Derived from the per-tick localized ego states of the driving-meta
-        stream, matching what the ego knows about its own motion online.
-
-        Args:
-            scene: The scene to read from.
-            driving_meta: The anchor tick's driving meta.
-            num_ticks: Ticks to cover, the anchor included; the result is
-                shorter where the log runs out.
-
-        Returns:
-            The past ego positions and yaws, index i = i ticks ago.
-        """
-        tick_duration_us = self._tick_duration_us
-        anchor_timestamp_us = scene.get_timestamp_at_iteration(0).time_us
-        anchor_position, anchor_yaw = se3_matrix_to_localized_pose(
-            np.asarray(driving_meta[LOCALIZED_EGO_STATE_KEY], dtype=np.float64),
-        )
-
-        poses_by_tick_age: dict[int, tuple[jt.Float[npt.NDArray, " 2"], float]] = {}
+        max_age: int,
+    ) -> dict[int, DrivingMeta]:
+        """Read the shared pose and control stream once, indexed by tick age."""
+        anchor = scene.get_timestamp_at_iteration(0).time_us
+        metas = {}
         for modality in scene.get_modality_between_timestamps(
-            anchor_timestamp_us - (num_ticks - 1) * tick_duration_us,
-            anchor_timestamp_us,
+            anchor - max_age * self._tick_duration_us,
+            anchor,
             ModalityType.CUSTOM,
             DRIVING_META_MODALITY_ID,
             inclusive="both",
         ):
             assert isinstance(modality, CustomModality)
-            age = round(
-                (anchor_timestamp_us - modality.timestamp.time_us) / tick_duration_us,
-            )
-            poses_by_tick_age[age] = se3_matrix_to_localized_pose(
-                np.asarray(modality.data[LOCALIZED_EGO_STATE_KEY], dtype=np.float64),
-            )
+            age = round((anchor - modality.timestamp.time_us) / self._tick_duration_us)
+            metas[age] = typing.cast("DrivingMeta", modality.data)
+        return metas
 
+    def _driving_history(
+        self,
+        view: _ResolvedSensorView,
+        metas: dict[int, DrivingMeta],
+        length: int,
+    ) -> tuple[DrivingStep, ...]:
+        """Take the contiguous suffix of completed ticks in this log."""
+        scene = view.normal_scene
+        anchor = scene.get_timestamp_at_iteration(0).time_us
+        speeds = {}
+        for state in scene.get_modality_between_timestamps(
+            anchor - length * self._tick_duration_us,
+            anchor,
+            ModalityType.EGO_STATE_SE3,
+            inclusive="left",
+        ):
+            assert isinstance(state, EgoStateSE3)
+            age = round((anchor - state.timestamp.time_us) / self._tick_duration_us)
+            speeds[age] = carla_forward_speed(state)
+
+        steps = []
+        for age in range(1, length + 1):
+            meta = metas.get(age)
+            if meta is None or age not in speeds:
+                break
+            steer, throttle, brake = (
+                meta.get("steer"),
+                meta.get("throttle"),
+                meta.get("brake"),
+            )
+            if steer is None or throttle is None or brake is None:
+                break
+            steps.append(
+                DrivingStep(
+                    speed=speeds[age],
+                    target_points=self._target_points_in_view(scene, meta, view),
+                    action=(float(steer), float(throttle), float(brake)),
+                )
+            )
+        return tuple(reversed(steps))
+
+    @staticmethod
+    def _past_ego_motion(
+        metas: dict[int, DrivingMeta],
+        driving_meta: DrivingMeta,
+        num_ticks: int,
+    ) -> tuple[jt.Float[npt.NDArray, "t 2"], jt.Float[npt.NDArray, " t"]]:
+        """Localized ego poses in the anchor frame, index i = i ticks ago."""
+        anchor_position, anchor_yaw = se3_matrix_to_localized_pose(
+            np.asarray(driving_meta[LOCALIZED_EGO_STATE_KEY], dtype=np.float64),
+        )
         cos_yaw, sin_yaw = np.cos(anchor_yaw), np.sin(anchor_yaw)
         to_anchor_rotation = np.array([[cos_yaw, sin_yaw], [-sin_yaw, cos_yaw]])
         positions: list[jt.Float[npt.NDArray, " 2"]] = []
         yaws: list[float] = []
         for age in range(num_ticks):
-            pose = poses_by_tick_age.get(age)
-            if pose is None:
+            meta = metas.get(age)
+            if meta is None:
                 break
-            position, yaw = pose
+            position, yaw = se3_matrix_to_localized_pose(
+                np.asarray(meta[LOCALIZED_EGO_STATE_KEY], dtype=np.float64),
+            )
             positions.append(to_anchor_rotation @ (position - anchor_position))
             yaws.append(geometry.normalize_angle_rad(yaw - anchor_yaw))
         return np.array(positions).reshape(-1, 2), np.array(yaws)

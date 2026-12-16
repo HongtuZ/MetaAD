@@ -1,5 +1,6 @@
 import logging
 import typing
+from collections import deque
 
 import carla
 import matplotlib
@@ -8,6 +9,8 @@ import torch
 
 from lead.api.abstract_driving_agent import AbstractDrivingAgent
 from lead.api.py123d_log_api import LEAD_INDEX_BY_CAMERA_ID
+from lead.api.scene_data import DrivingStep, SceneData
+from lead.common.base_agent import CarlaSensorData
 from lead.common.logging_setup import setup_logging
 from lead.evaluation.inference.trackers import PathSpeedTracker, WaypointTracker
 from lead.policy.transfuser.transfuser import AgentPrediction, Prediction
@@ -46,6 +49,61 @@ class TransfuserAgent(AbstractDrivingAgent):
         """
         self.waypoint_tracker = WaypointTracker(self.lead_config)
         self.path_speed_tracker = PathSpeedTracker(self.lead_config)
+        self.driving_history: deque[DrivingStep] = deque(
+            maxlen=self.lead_config.policy.transfuser.driving_history_length,
+        )
+        self._previous_observation = None
+        config = self.lead_config.policy.transfuser
+        length = config.driving_history_length
+        self._bev_ages = (
+            config.meta_camera_ages(length)[1:]
+            if length and config.meta_use_scene_context
+            else ()
+        )
+        self._bev_history: deque[torch.Tensor] = deque(
+            maxlen=max(self._bev_ages, default=0)
+        )
+
+    def add_cached_features(self, batch: dict[str, typing.Any]) -> None:
+        """Use the same capture ages as training, without replaying sensors."""
+        history = self._bev_history
+        if history:
+            batch["history_bev_features"] = torch.stack(
+                [
+                    history[-age]
+                    if age <= len(history)
+                    else torch.zeros_like(history[-1])
+                    for age in reversed(self._bev_ages)
+                ],
+                dim=1,
+            )
+
+    def build_scene_data(self, sensor_data: CarlaSensorData) -> SceneData:
+        """Pair the previous observation with the control actually applied."""
+        scene = super().build_scene_data(sensor_data)
+        if self.driving_history.maxlen:
+            if self._previous_observation is not None:
+                speed, points = self._previous_observation
+                self.driving_history.append(
+                    DrivingStep(
+                        speed,
+                        points,
+                        (self.control.steer, self.control.throttle, self.control.brake),
+                    ),
+                )
+            scene.driving_history = tuple(self.driving_history)
+            assert scene.previous_target_point is not None
+            assert scene.target_point is not None
+            assert scene.next_target_point is not None
+            self._previous_observation = (
+                float(sensor_data["speed"]),
+                (
+                    scene.previous_target_point,
+                    scene.target_point,
+                    scene.next_target_point,
+                ),
+            )
+        return scene
 
     def compute_control(
         self,
@@ -61,6 +119,8 @@ class TransfuserAgent(AbstractDrivingAgent):
         Returns:
             The vehicle control to apply this step.
         """
+        if prediction.pooled_bev is not None:
+            self._bev_history.append(prediction.pooled_bev)
         self.agent_prediction = self._build_agent_prediction(prediction, features)
         return carla.VehicleControl(
             steer=float(self.agent_prediction.steer),

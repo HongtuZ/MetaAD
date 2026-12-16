@@ -1,5 +1,12 @@
 #!/usr/bin/bash
 
+script_dir=$(dirname "${BASH_SOURCE[0]}")
+carla_root=$("$script_dir/dotenv" CARLA_ROOT) || exit 1
+if [ -z "$carla_root" ] || [ ! -x "$carla_root/CarlaUE4.sh" ]; then
+	echo "Cannot run CarlaUE4.sh under '$carla_root'. Check CARLA_ROOT in .env or your environment." >&2
+	exit 1
+fi
+
 port=2000
 # if there is first argument, use it as port
 if [ "$1" != "" ]; then
@@ -17,7 +24,7 @@ fi
 # CARLA_QUALITY_LEVEL=Low trades rendering fidelity for speed.
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
 __NV_PRIME_RENDER_OFFLOAD=1 \
-$(dotenv CARLA_ROOT)/CarlaUE4.sh \
+"$carla_root/CarlaUE4.sh" \
     -world-port=$port \
     -resx=800 \
     -resy=600 \

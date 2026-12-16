@@ -38,6 +38,8 @@ class SceneLoadingSpec:
     # Future scene iterations whose driving metas and ego states the scene data
     # carries (empty = none).
     future_iterations: tuple[int, ...] = ()
+    # Consecutive ticks of ego observations and applied controls before the anchor.
+    driving_history_length: int = 0
 
     @staticmethod
     def union(specs: Iterable["SceneLoadingSpec"]) -> "SceneLoadingSpec":
@@ -59,6 +61,10 @@ class SceneLoadingSpec:
             read_semantic_cameras=any(spec.read_semantic_cameras for spec in specs),
             read_map_api=any(spec.read_map_api for spec in specs),
             future_iterations=_merged(spec.future_iterations for spec in specs),
+            driving_history_length=max(
+                (spec.driving_history_length for spec in specs),
+                default=0,
+            ),
         )
 
 

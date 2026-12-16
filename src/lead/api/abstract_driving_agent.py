@@ -561,6 +561,9 @@ class AbstractDrivingAgent(BaseAgent, autonomous_agent.AutonomousAgent, abc.ABC)
             meters_travelled=self.meters_travelled,
         )
 
+    def add_cached_features(self, batch: dict[str, typing.Any]) -> None:
+        """Attach any observations cached from earlier policy calls."""
+
     @torch.inference_mode()
     def run_step(
         self,
@@ -599,6 +602,7 @@ class AbstractDrivingAgent(BaseAgent, autonomous_agent.AutonomousAgent, abc.ABC)
             self.policy.build_features(scene_data),
             self.device,
         )
+        self.add_cached_features(self.features)
         self.save_input_log()
         prediction = self.policy_runner.forward(self.features)
         self.control = self.compute_control(prediction, self.features)

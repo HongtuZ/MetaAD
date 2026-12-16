@@ -10,7 +10,7 @@ from typing import TypedDict
 
 import numpy as np
 import torch
-from jaxtyping import Float32, Float64, Int32, Int64, UInt, UInt8
+from jaxtyping import Bool, Float32, Float64, Int32, Int64, UInt, UInt8
 
 from lead.api.array_types import (
     BevSemanticGrid,
@@ -19,6 +19,14 @@ from lead.api.array_types import (
     StitchedRgb,
 )
 from lead.api.training_sample import PolicyTrainingSample
+
+SCENE_LABELS = (
+    "is_junction",
+    "vehicle_hazard",
+    "walker_hazard",
+    "light_hazard",
+    "stop_sign_hazard",
+)
 
 
 @dataclass
@@ -64,6 +72,15 @@ class TransfuserTrainingSample(PolicyTrainingSample):
     target_point: Point2D | None = None
     next_target_point: Point2D | None = None
     speed: float | None = None
+    # States include the anchor as the last dynamics target. Actions exclude it.
+    history_states: Float32[np.ndarray, "num_states state_dim"] | None = None
+    history_lidar: Float32[np.ndarray, "num_rigs 1 bev_h bev_w"] | None = None
+    history_sensor_mask: Bool[np.ndarray, " num_rigs"] | None = None
+    history_rgb: UInt8[np.ndarray, "num_rigs 3 rgb_h rgb_w"] | None = None
+    scene_targets: Float32[np.ndarray, " n_labels"] | None = None
+    active_scenario_id: int | None = None
+    history_actions: Float32[np.ndarray, "t 3"] | None = None
+    history_mask: Bool[np.ndarray, " t"] | None = None
 
     # --- Identity ---
     town: str | None = None
@@ -89,6 +106,12 @@ class TransfuserTrainingSample(PolicyTrainingSample):
             The batch, with every float64 tensor narrowed to float32.
         """
         batch = super().collate(samples)
+        if "history_states" in batch:
+            # Encode log names before device transfer, keeping duplicate routes
+            # together without string operations in the compiled model.
+            routes = batch["route_number"]
+            ids = {name: i for i, name in enumerate(dict.fromkeys(routes))}
+            batch["trajectory_id"] = torch.tensor([ids[name] for name in routes])
         return {
             key: value.to(torch.float32)
             if isinstance(value, torch.Tensor) and value.dtype == torch.float64
@@ -134,6 +157,17 @@ class TransfuserForwardBatch(TypedDict, total=False):
     target_point: Float32[torch.Tensor, "b 2"]
     next_target_point: Float32[torch.Tensor, "b 2"]
     speed: Float32[torch.Tensor, " b"]
+    history_states: Float32[torch.Tensor, "b num_states state_dim"]
+    history_lidar: Float32[torch.Tensor, "b num_rigs 1 bev_h bev_w"]
+    history_sensor_mask: Bool[torch.Tensor, "b num_rigs"]
+    history_bev_features: Float32[torch.Tensor, "b num_rigs pooled_dim"]
+    scene_features: Float32[torch.Tensor, "b num_captures pooled_dim"]
+    history_rgb: UInt8[torch.Tensor, "b num_rigs 3 rgb_h rgb_w"]
+    scene_targets: Float32[torch.Tensor, "b n_labels"]
+    active_scenario_id: Int64[torch.Tensor, " b"]
+    history_actions: Float32[torch.Tensor, "b t 3"]
+    history_mask: Bool[torch.Tensor, "b t"]
+    trajectory_id: Int64[torch.Tensor, " b"]
 
     town: list[str]
     scenario_type: list[str]
@@ -184,6 +218,12 @@ class TransfuserOutputs(TypedDict, total=False):
     target_point: Point2D
     next_target_point: Point2D
     speed: float
+    history_states: Float32[np.ndarray, "num_states state_dim"]
+    history_lidar: Float32[np.ndarray, "num_rigs 1 bev_h bev_w"]
+    history_sensor_mask: Bool[np.ndarray, " num_rigs"]
+    history_rgb: UInt8[np.ndarray, "num_rigs 3 rgb_h rgb_w"]
+    history_actions: Float32[np.ndarray, "t 3"]
+    history_mask: Bool[np.ndarray, " t"]
 
     town: str
     scenario_type: str

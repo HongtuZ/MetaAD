@@ -38,6 +38,24 @@ class TransfuserConfig(
         return "transfuser_training_cache"
 
     @property
+    def meta_ego_state_dim(self) -> int:
+        """Speed and the enabled navigation points, in planning input order."""
+        return int(self.use_velocity) + 2 * sum(
+            (
+                self.use_target_point,
+                self.use_previous_target_point,
+                self.use_next_target_point,
+            ),
+        )
+
+    @property
+    def meta_state_dim(self) -> int:
+        """Ego inputs and projected TransFuser BEV features."""
+        return self.meta_ego_state_dim + (
+            self.meta_sensor_dim if self.meta_use_scene_context else 0
+        )
+
+    @property
     def future_window_num_iterations(self) -> int:
         """Ticks of future a scene must provide; none unless the planning labels are built."""
         return self.future_ego_pose_num_iterations if self.needs_planning_targets else 0
@@ -119,5 +137,12 @@ class TransfuserConfig(
 
         if not self.predict_target_speed:
             weights["loss_target_speed"] = 0.0
+
+        if self.use_planning_decoder and self.use_meta_planning_decoder:
+            weights["loss_meta_dynamic"] = self.meta_dynamic_loss_weight
+            weights["loss_meta_focal"] = self.meta_focal_loss_weight
+            if self.meta_use_scene_context:
+                weights["loss_meta_scene"] = self.meta_scene_loss_weight
+                weights["loss_meta_scenario"] = self.meta_scenario_loss_weight
 
         return weights

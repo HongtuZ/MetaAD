@@ -19,12 +19,14 @@ from lead.config import LeadConfig
 from lead.config.policy.transfuser.transfuser_config import TransfuserConfig
 from lead.log_reader import SceneData
 from lead.log_reader.scene_loader import SceneLoader
+from lead.policy.transfuser.dataloader.features import history_spec
 from lead.policy.transfuser.dataloader.sample import TransfuserForwardBatch
 from lead.policy.transfuser.network.bev_decoder import BEVDecoder
 from lead.policy.transfuser.network.center_net_decoder import (
     CenterNetBoundingBoxPrediction,
     CenterNetDecoder,
 )
+from lead.policy.transfuser.network.meta_planning_decoder import MetaPlanningDecoder
 from lead.policy.transfuser.network.perspective_decoder import PerspectiveDecoder
 from lead.policy.transfuser.network.planning_decoder import PlanningDecoder
 from lead.policy.transfuser.network.radar_detector import RadarDetector
@@ -90,7 +92,12 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
             )
 
         if self.config.use_planning_decoder:
-            self.planning_decoder = PlanningDecoder(
+            decoder = (
+                MetaPlanningDecoder
+                if self.config.use_meta_planning_decoder
+                else PlanningDecoder
+            )
+            self.planning_decoder = decoder(
                 input_bev_channels=self.backbone.num_lidar_features,
                 lead_config=lead_config,
             )
@@ -107,15 +114,63 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
             )
         return batch
 
+    @staticmethod
+    def _pool_bev(bev: torch.Tensor) -> torch.Tensor:
+        """Keep the four spatial quadrants without a second perception network."""
+        return (
+            torch.nn.functional.adaptive_avg_pool2d(bev.detach(), (2, 2))
+            .flatten(1)
+            .float()
+        )
+
+    @torch.no_grad()
+    def _past_bev(self, batch: TransfuserForwardBatch) -> torch.Tensor:
+        """Replay logged captures with shared weights and fixed batch statistics."""
+        if "history_bev_features" in batch:
+            return batch["history_bev_features"]
+        if "history_rgb" not in batch and not self.training:
+            # The first online tick has no cached observations yet.
+            states = batch["history_states"]
+            count = len(self.config.meta_camera_ages(states.shape[1] - 1)) - 1
+            return states.new_zeros(
+                (states.shape[0], count, 4 * self.backbone.num_lidar_features)
+            )
+        features = []
+        was_training = self.backbone.training
+        self.backbone.eval()
+        try:
+            # Limit peak activation memory to one capture per sample.
+            for index, rgb in enumerate(batch["history_rgb"].unbind(1)):
+                inputs: TransfuserForwardBatch = {"rgb": rgb}
+                if not self.config.LTF:
+                    inputs["rasterized_lidar"] = batch["history_lidar"][:, index]
+                bev, _ = self.backbone(inputs)
+                features.append(self._pool_bev(bev))
+        finally:
+            self.backbone.train(was_training)
+        return torch.stack(features, dim=1).masked_fill(
+            ~batch["history_sensor_mask"][..., None], 0
+        )
+
     def forward(self, batch: TransfuserForwardBatch) -> Prediction:
         auxiliary_log: AuxiliaryLog = {}
+        planning_losses: TaskLosses = {}
         pred_route = pred_future_waypoints = pred_target_speed_distribution = (
             pred_target_speed_scalar
         ) = None
         pred_semantic = pred_depth = pred_bounding_box = pred_bev_semantic = None
 
-        # Backbone
+        # Read past observations before the anchor can update batch statistics.
+        use_scene = (
+            self.config.driving_history_length and self.config.meta_use_scene_context
+        )
+        past = self._past_bev(batch) if use_scene else None
         bev_features, image_features = self.backbone(batch)
+        pooled_bev = None
+        if past is not None:
+            pooled_bev = self._pool_bev(bev_features)
+            batch = batch.copy()
+            batch["scene_features"] = torch.cat((past, pooled_bev[:, None]), dim=1)
 
         # Radar detection
         radar_features = radar_predictions = None
@@ -139,6 +194,7 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
                 planner_radar_predictions,
                 batch,
                 log=auxiliary_log,
+                auxiliary_losses=planning_losses,
             )
 
         # Semantic segmentation forward pass
@@ -178,6 +234,8 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
             target_speed_distribution=pred_target_speed_distribution,
             target_speed_scalar=pred_target_speed_scalar,
             route=pred_route,
+            planning_losses=planning_losses,
+            pooled_bev=pooled_bev,
             # CARLA perception prediction
             semantic=pred_semantic,
             depth=pred_depth,
@@ -247,6 +305,7 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
 
         # Planning loss
         if self.config.use_planning_decoder:
+            loss.update(predictions.planning_losses)
             self.planning_decoder.compute_loss(
                 data=batch,
                 predictions=predictions,
@@ -279,12 +338,22 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
             "target_point",
             "next_target_point",
             "speed",
+            "history_states",
+            "history_lidar",
+            "history_sensor_mask",
+            "history_rgb",
+            "history_actions",
+            "history_mask",
         ):
             if key not in features:
                 continue
             batch[key] = torch.as_tensor(
                 np.asarray(features[key]),
-                dtype=torch.float32,
+                dtype={
+                    "history_mask": torch.bool,
+                    "history_sensor_mask": torch.bool,
+                    "history_rgb": torch.uint8,
+                }.get(key, torch.float32),
                 device=device,
             )[None]
         return batch
@@ -308,6 +377,11 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
             past_tick_ages=self.config.past_lidar_tick_ages,
             tick_duration_us=round(1e6 / self.lead_config.expert.simulation.carla_fps),
             camera_ids=[CameraID(camera) for camera in self.config.input_cameras],
+            history_spec=history_spec(
+                self.config,
+                self.config.driving_history_length,
+                self.lead_config.expert.sensor_rig.use_radars,
+            ),
         )
 
     def build_dataset(self) -> SizedDataset:
@@ -426,6 +500,8 @@ class Prediction:
     # Auxiliary values the heads recorded during the forward pass; compute_loss
     # appends to it and hands it to the trainer for scalar logging.
     auxiliary_log: AuxiliaryLog = field(default_factory=dict)
+    planning_losses: TaskLosses = field(default_factory=dict)
+    pooled_bev: torch.Tensor | None = None
 
 
 @dataclass

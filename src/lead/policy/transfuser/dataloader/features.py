@@ -6,6 +6,7 @@ from collections.abc import Mapping
 import jaxtyping as jt
 import numpy as np
 import numpy.typing as npt
+from py123d.datatypes.sensors.base_camera import Camera
 
 from lead.api.point_cloud_transforms import (
     lidar_sweep_to_carla_ego_frame,
@@ -13,11 +14,91 @@ from lead.api.point_cloud_transforms import (
     split_radar_by_sensor,
 )
 from lead.common.sensors import ransac
-from lead.config import LeadConfig
-from lead.log_reader import SceneData, view_geometry
+from lead.config import LeadConfig, TransfuserConfig
+from lead.log_reader import SceneData, SceneLoadingSpec, view_geometry
 from lead.log_reader.carla_decoding import carla_forward_speed
 from lead.policy.transfuser.dataloader.point_cloud import accumulate_lidar_points
 from lead.policy.transfuser.dataloader.sample import TransfuserOutputs
+
+
+def history_spec(
+    config: TransfuserConfig, length: int, use_radars: bool
+) -> SceneLoadingSpec:
+    """Request only past captures. The planner already reads the anchor."""
+    if not length or not config.meta_use_scene_context:
+        return SceneLoadingSpec(driving_history_length=length)
+    ages = config.meta_camera_ages(length)[1:]
+
+    def sweep_ages(offsets: tuple[int, ...]) -> tuple[int, ...]:
+        return tuple(sorted({age + offset for age in ages for offset in offsets}))
+
+    return SceneLoadingSpec(
+        driving_history_length=length,
+        rgb_tick_ages=ages,
+        lidar_tick_ages=sweep_ages(config.past_lidar_tick_ages)
+        if not config.LTF
+        else (),
+        radar_tick_ages=sweep_ages(config.past_radar_tick_ages)
+        if use_radars and not config.LTF and config.merge_radar_into_lidar
+        else (),
+    )
+
+
+def build_driving_history(
+    scene_data: SceneData,
+    lead_config: LeadConfig,
+    *,
+    num_windows: int = 1,
+) -> TransfuserOutputs:
+    """Left-pad completed transitions and normalize just like the planner."""
+    config = lead_config.policy.transfuser
+    length = num_windows * config.driving_history_length
+    states = np.zeros((length + 1, config.meta_ego_state_dim), dtype=np.float32)
+    actions = np.zeros((length, 3), dtype=np.float32)
+    mask = np.zeros(length, dtype=bool)
+    scale = np.asarray(config.target_point_normalization_xy).reshape(2)
+
+    def state(speed, points):
+        previous, current, following = points
+        values = [speed / config.max_speed_mps] if config.use_velocity else []
+        for enabled, point in (
+            (config.use_target_point, current),
+            (config.use_previous_target_point, previous),
+            (config.use_next_target_point, following),
+        ):
+            if enabled:
+                assert point is not None
+                values.extend(point / scale)
+        return values
+
+    assert scene_data.ego_state is not None
+    states[-1] = state(
+        carla_forward_speed(scene_data.ego_state),
+        (
+            scene_data.previous_target_point,
+            scene_data.target_point,
+            scene_data.next_target_point,
+        ),
+    )
+    for age, step in enumerate(reversed(scene_data.driving_history[-length:]), 1):
+        states[-age - 1] = state(step.speed, step.target_points)
+        actions[-age] = step.action
+        mask[-age] = True
+    result: TransfuserOutputs = {
+        "history_states": states,
+        "history_actions": actions,
+        "history_mask": mask,
+    }
+    if config.meta_use_scene_context and scene_data.past_cameras is not None:
+        result.update(build_scene_history(scene_data, lead_config, length))
+    return result
+
+
+def _stitch_cameras(cameras: list[Camera]) -> np.ndarray:
+    """Build the same channel-first RGB input at every capture."""
+    return np.concatenate([camera.image for camera in cameras], axis=1).transpose(
+        2, 0, 1
+    )
 
 
 def build_camera_features(
@@ -36,12 +117,7 @@ def build_camera_features(
     data: TransfuserOutputs = {}
     transfuser_config = lead_config.policy.transfuser
 
-    # RGB: concatenate the per-camera images side by side, left to right.
-    stitched_camera_image = np.concatenate(
-        [camera.image for camera in scene_data.cameras],
-        axis=1,
-    )
-    data["rgb"] = np.transpose(stitched_camera_image, (2, 0, 1))
+    data["rgb"] = _stitch_cameras(scene_data.cameras)
 
     for key in ("previous_target_point", "target_point", "next_target_point"):
         point = getattr(scene_data, key)
@@ -59,6 +135,8 @@ def build_camera_features(
 def build_lidar_raster(
     scene_data: SceneData,
     lead_config: LeadConfig,
+    *,
+    anchor_age: int = 0,
 ) -> TransfuserOutputs:
     """The BEV lidar raster of one scene's sweep window.
 
@@ -68,29 +146,52 @@ def build_lidar_raster(
     Args:
         scene_data: One tick of raw driving data in the ego view frame.
         lead_config: Root config tree.
+        anchor_age: Tick age of the camera capture to align the sweeps to.
 
     Returns:
         The rasterized lidar tensor, or an empty dict without lidar sweeps.
     """
     if scene_data.lidar_sweeps is None:
         return {}
+    # The scene encoder can request a longer history than the backbone.
+    # Keep the backbone raster identical to the cached version.
+    config = lead_config.policy.transfuser
+    extra_history = config.driving_history_length and config.meta_use_scene_context
+    lidar_ages = (
+        config.past_lidar_tick_ages if extra_history else scene_data.lidar_sweeps
+    )
+    radar_ages = (
+        config.past_radar_tick_ages
+        if extra_history
+        else (scene_data.radar_sweeps or {})
+    )
     assert scene_data.past_ego_positions is not None
     assert scene_data.past_ego_yaws is not None
+    positions = scene_data.past_ego_positions
+    yaws = scene_data.past_ego_yaws
+    if anchor_age:
+        # Rebase the logged poses into this capture's ego frame. Only
+        # sweeps at or before the capture contribute to its raster.
+        cos, sin = np.cos(yaws[anchor_age]), np.sin(yaws[anchor_age])
+        positions = (positions[anchor_age:] - positions[anchor_age]) @ np.array(
+            [[cos, -sin], [sin, cos]]
+        )
+        yaws = yaws[anchor_age:] - yaws[anchor_age]
     lidar_points = accumulate_lidar_points(
         {
-            age: lidar_sweep_to_carla_ego_frame(lidar)
+            age - anchor_age: lidar_sweep_to_carla_ego_frame(lidar)
             for age, lidar in scene_data.lidar_sweeps.items()
+            if age - anchor_age in lidar_ages
         },
-        (
-            None
-            if scene_data.radar_sweeps is None
-            else {
-                age: radar_returns_to_carla_ego_frame(radar)[:, :3].astype(np.float64)
-                for age, radar in scene_data.radar_sweeps.items()
-            }
-        ),
-        scene_data.past_ego_positions,
-        scene_data.past_ego_yaws,
+        {
+            age - anchor_age: radar_returns_to_carla_ego_frame(radar)[:, :3].astype(
+                np.float64
+            )
+            for age, radar in (scene_data.radar_sweeps or {}).items()
+            if age - anchor_age in radar_ages
+        },
+        positions,
+        yaws,
         lead_config,
     )
     if scene_data.rig_perturbation is not None:
@@ -105,6 +206,42 @@ def build_lidar_raster(
             lidar_points_ego_frame=lidar_points,
         )[None],
     }
+
+
+def build_scene_history(
+    scene: SceneData, lead_config: LeadConfig, length: int
+) -> TransfuserOutputs:
+    """Reconstruct the backbone inputs at past camera ticks, oldest first."""
+    config = lead_config.policy.transfuser
+    ages = config.meta_camera_ages(length)[1:]
+    rgb = np.zeros(
+        (len(ages), 3, config.final_image_height, config.final_image_width),
+        dtype=np.uint8,
+    )
+    mask = np.zeros(len(ages), dtype=bool)
+    result: TransfuserOutputs = {"history_rgb": rgb, "history_sensor_mask": mask}
+    if not config.LTF:
+        result["history_lidar"] = np.zeros(
+            (len(ages), 1, config.lidar_height_pixel, config.lidar_width_pixel),
+            dtype=np.float32,
+        )
+    for index, age in enumerate(reversed(ages)):
+        cameras = (scene.past_cameras or {}).get(age)
+        if not cameras:
+            continue
+        if not config.LTF:
+            if (
+                age not in (scene.lidar_sweeps or {})
+                or scene.past_ego_yaws is None
+                or age >= len(scene.past_ego_yaws)
+            ):
+                continue
+            result["history_lidar"][index] = build_lidar_raster(
+                scene, lead_config, anchor_age=age
+            )["rasterized_lidar"]
+        rgb[index] = _stitch_cameras(cameras)
+        mask[index] = True
+    return result
 
 
 def build_radar_features(
@@ -156,6 +293,9 @@ def build_features(
         The model inputs of one unbatched sample.
     """
     data: dict[str, typing.Any] = dict(build_camera_features(scene_data, lead_config))
+    config = lead_config.policy.transfuser
+    if config.driving_history_length:
+        data.update(build_driving_history(scene_data, lead_config))
     data.update(build_lidar_raster(scene_data, lead_config))
     data.update(build_radar_features(scene_data, lead_config))
     return data

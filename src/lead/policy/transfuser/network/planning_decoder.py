@@ -133,6 +133,14 @@ class PlanningDecoder(nn.Module):
             persistent=False,
         )
 
+    def _planning_queries(
+        self,
+        batch_size: int,
+        data: TransfuserForwardBatch,
+        auxiliary_losses: TaskLosses | None,
+    ) -> torch.Tensor:
+        return self.query.repeat(batch_size, 1, 1)
+
     def forward(
         self,
         bev_features: jt.Float[torch.Tensor, "bs bev_dim height_bev width_bev"],
@@ -140,6 +148,8 @@ class PlanningDecoder(nn.Module):
         radar_predictions: jt.Float[torch.Tensor, "B Q 4"] | None,
         data: TransfuserForwardBatch,
         log: AuxiliaryLog,
+        *,
+        auxiliary_losses: TaskLosses | None = None,
     ) -> tuple[
         jt.Float[torch.Tensor, "B n_checkpoints 2"] | None,
         jt.Float[torch.Tensor, "B n_waypoints 2"] | None,
@@ -153,6 +163,7 @@ class PlanningDecoder(nn.Module):
             radar_predictions: Radar predictions.
             data: TransfuserForwardBatch
             log: dict
+            auxiliary_losses: Optional destination for context supervision.
         Returns:
             route: Spatial path.
             waypoints: Spatial and temporal path.
@@ -167,9 +178,8 @@ class PlanningDecoder(nn.Module):
             log=log,
         )
 
-        bs = context_tokens.shape[0]
-
-        queries = self.transformer_decoder(self.query.repeat(bs, 1, 1), context_tokens)
+        inputs = self._planning_queries(context_tokens.shape[0], data, auxiliary_losses)
+        queries = self.transformer_decoder(inputs, context_tokens)
 
         # Split the queries flexibly based on what we're predicting
         query_idx = 0
@@ -406,9 +416,15 @@ class PlanningContextEncoder(nn.Module):
             )
             logger.info("Using velocity encoder.")
 
+        if (
+            self.config.use_target_point
+            or self.config.use_previous_target_point
+            or self.config.use_next_target_point
+        ):
+            self.tp_encoder = nn.Linear(2, config.transfuser_token_dim)
+
         if self.config.use_target_point:
             self.num_status_tokens += 1
-            self.tp_encoder = nn.Linear(2, config.transfuser_token_dim)
             logger.info("Using target point encoder.")
 
         if self.config.use_previous_target_point:
