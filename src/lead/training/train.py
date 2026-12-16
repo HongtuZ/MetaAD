@@ -1017,14 +1017,14 @@ def _fast_fail_excepthook(exc_type, exc_value, exc_tb) -> None:
 
 
 @record  # Records error and tracebacks in case of failure
-def main() -> None:
+def main(module_class: type[LeadLightningModule] = LeadLightningModule) -> None:
     sys.excepthook = _fast_fail_excepthook
 
     config = run_config.initialize_config()
     pl.seed_everything(config.training.experiment.seed, workers=True)
     run_config.save_config(config)
 
-    module = LeadLightningModule(config)
+    module = module_class(config)
     trainer = _build_trainer(config)
 
     resume_checkpoint_path = None

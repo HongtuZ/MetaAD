@@ -149,12 +149,17 @@ class AbstractPolicyDataset(SizedDataset, abc.ABC):
         return len(self._scene_loader)
 
     def __getitem__(self, scene_index: int) -> PolicyTrainingSample:
+        return self.read_sample(
+            scene_index, self._scene_loader.draw_sensor_view(scene_index)
+        )
+
+    def read_sample(self, scene_index: int, sensor_view: str) -> PolicyTrainingSample:
+        """Read a training sample using an explicit sensor view."""
         import time
 
         self.prepare_read()
         start_loading_time = time.time()
 
-        sensor_view = self._scene_loader.draw_sensor_view(scene_index)
         # Empty when no store is configured, when this draw landed on a sensor
         # view the store does not hold, and when the store does not hold this
         # sample; in every case each part computes.
