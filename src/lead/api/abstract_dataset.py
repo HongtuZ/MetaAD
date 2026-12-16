@@ -15,7 +15,7 @@ from typing import ClassVar
 
 from py123d.common.io.camera.jpeg_camera_io import set_jpeg_decoder
 from py123d.common.io.camera.png_camera_io import set_png_decoder
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 from lead.api.py123d_log_api import NORMAL_SENSOR_VIEW, PERTURBATED_SENSOR_VIEW
 from lead.api.scene_loading_spec import SceneLoadingSpec
@@ -31,6 +31,12 @@ LOG = logging.getLogger(__name__)
 
 class SizedDataset(Dataset, Sized, abc.ABC):
     """A map-style :class:`Dataset` reporting its length, as training requires."""
+
+    def training_sampler(
+        self, batch_size: int, world_size: int, rank: int
+    ) -> Sampler | None:
+        """Optional rank-local sampler. By default Lightning shuffles individual scenes."""
+        return None
 
 
 class AbstractPolicyDataset(SizedDataset, abc.ABC):

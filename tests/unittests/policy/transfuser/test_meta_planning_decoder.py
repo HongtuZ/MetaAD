@@ -1,6 +1,6 @@
 """Causal driving context and planning supervision."""
 
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -438,3 +438,117 @@ def test_task_z_changes_with_traffic_without_ego_or_action_changes(config):
     data["scene_targets"].fill_(1.0)
     torch.testing.assert_close(queries, decoder._planning_queries(4, data, losses))
     assert losses["loss_meta_scene"].item() > 0
+
+
+def test_stream_sampler_preserves_order_view_and_shards(config, monkeypatch):
+    from torch.utils.data import DataLoader
+
+    config.training.data.read_from_cache_store = False
+    config.policy.transfuser.meta_stream_training = True
+    scenes = []
+    for name in ("drive_a", "drive_b", "drive_c", "drive_d"):
+        for i in reversed(range(83)):
+            scene = Mock(spec=SceneAPI, log_name=name)
+            scene.get_timestamp_at_iteration.return_value = Timestamp.from_us(
+                (i + int(i >= 40)) * 250_000
+            )
+            scenes.append(scene)
+    loader = MagicMock(spec=SceneLoader)
+    loader.scenes = scenes
+    loader.__len__.return_value = len(scenes)
+    loader.has_perturbated_sensor_view.return_value = True
+    dataset = TransfuserDataset(config, loader)
+    part = dataset.get_sample_parts()["driving_history"]
+    assert part.reads == SceneLoadingSpec(driving_history_length=6)
+    seen = set()
+    for rank in range(2):
+        sampler = dataset.training_sampler(3, 2, rank)
+        indices = list(sampler)
+        assert len(indices) == len(sampler) == 165
+        assert indices == list(sampler)
+        assert sum(i.continues for i in indices) > 130
+        for i, current in enumerate(indices):
+            assert current.scene_id not in seen
+            seen.add(current.scene_id)
+            if i < 3:
+                assert not current.continues
+                continue
+            previous = indices[i - 3]
+            a, b = scenes[previous.scene_id], scenes[current.scene_id]
+            consecutive = (
+                a.log_name == b.log_name
+                and b.get_timestamp_at_iteration(0).time_us
+                - a.get_timestamp_at_iteration(0).time_us
+                == 250_000
+            )
+            assert current.continues == consecutive
+            if consecutive:
+                assert current.perturb == previous.perturb
+        sampler.set_epoch(1)
+        assert list(sampler) != indices
+        sampler.set_epoch(0)
+        monkeypatch.setattr(
+            dataset,
+            "read_sample",
+            lambda i, view: TransfuserTrainingSample(extras={"id": i, "view": view}),
+        )
+        batches = DataLoader(
+            dataset, sampler=sampler, batch_size=3, collate_fn=dataset.collate_fn
+        )
+        for step, batch in enumerate(batches):
+            expected = indices[step * 3 : (step + 1) * 3]
+            assert batch["id"].tolist() == [i.scene_id for i in expected]
+            assert batch["history_continues"].tolist() == [
+                i.continues for i in expected
+            ]
+            assert batch["view"] == [
+                "perturbated_view" if i.perturb else "normal_view" for i in expected
+            ]
+    config.training.data.loader_in_order = False
+    with pytest.raises(ValueError, match="loader_in_order"):
+        dataset.training_sampler(3, 2, 0)
+
+
+def test_stream_reuses_detached_bev_and_resets_individual_rows(config, monkeypatch):
+    monkeypatch.setattr(
+        "lead.policy.transfuser.transfuser.TransfuserBackbone", lambda _: _Backbone()
+    )
+    config.policy.transfuser.meta_stream_training = True
+    model = Transfuser(config)
+    batch = dict(
+        rgb=torch.randint(256, (2, 3, 4, 4), dtype=torch.uint8),
+        rasterized_lidar=torch.rand(2, 1, 4, 4),
+        speed=torch.rand(2),
+        target_point=torch.rand(2, 2),
+        previous_target_point=torch.rand(2, 2),
+        next_target_point=torch.rand(2, 2),
+        history_states=torch.rand(2, 7, 7),
+        history_actions=torch.rand(2, 6, 3),
+        history_mask=torch.ones(2, 6, dtype=torch.bool),
+        trajectory_id=torch.arange(2),
+        history_continues=torch.zeros(2, dtype=torch.bool),
+    )
+    model.prepare_training_history(batch)
+    assert not batch["history_bev_features"].any()
+    # A profiling forward must not advance history.
+    model(batch)
+    assert model._training_bev is None
+    outputs = []
+    model.backbone.calls.clear()
+    for step in range(3):
+        batch["rgb"].random_(256)
+        batch["history_continues"] = torch.tensor([step > 0, step == 1])
+        model.prepare_training_history(batch)
+        pred = model(batch)
+        model.update_training_history(batch, pred)
+        outputs.append(pred.pooled_bev)
+    assert len(model.backbone.calls) == 3
+    past = batch["history_bev_features"]
+    torch.testing.assert_close(past[0], torch.stack([outputs[0][0], outputs[1][0]]))
+    assert not past[1].any()
+    assert not past.requires_grad
+    torch.testing.assert_close(model._training_bev[:, -1], outputs[-1])
+    assert not any("_training_bev" in k for k in model.state_dict())
+    sum(pred.planning_losses.values()).backward()
+    assert model.planning_decoder.scene_projection[0].weight.grad.abs().sum() > 0
+    assert model.backbone.norm.weight.grad is None

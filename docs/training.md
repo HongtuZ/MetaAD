@@ -104,3 +104,32 @@ Set `policy.transfuser.meta_use_scene_context=false` for the ego-only
 to 145 when scene context is enabled. Train the new layers before evaluation.
 Checkpoints with separate camera and traffic CNNs need a new scene projection
 and retraining of the context branch.
+
+### Reusing scene features during MetaPlanningDecoder training
+
+Append these overrides to the usual post-training command, or use the local
+script with its existing pretrained weights and raster cache.
+
+```bash
+LEAD_CONFIG="policy.transfuser.use_meta_planning_decoder=true policy.transfuser.meta_stream_training=true" bash scripts/common/posttrain.sh
+```
+
+Keep `training.data.loader_in_order=true` (the default). This mode shuffles
+blocks of 64 captures each epoch and advances each batch row in time. Each
+rank keeps its own short history of detached, pooled BEVs. The loader reads
+ego states and controls for both windows, with no additional historical
+camera or point-cloud reads. Training uses one backbone forward per batch,
+and the scene projection still receives gradients from the four Meta losses.
+No new on-disk cache is required. Evaluation is unchanged.
+
+This changes the sampling order. A continuous run uses a single sensor view.
+At an epoch boundary, log change or missing camera tick, the affected row
+starts with zero scene history. With default settings it fills after four
+steps. Cached features reflect recent weights, training-mode dropout and
+color augmentation. Turn off `meta_stream_training` to replay each sample's
+history with the current weights in evaluation mode.
+
+Compare steady-state samples/s and `trainer/average_loading_time` after
+compilation. The per-step `meta/stream_continuation` metric reports the
+fraction of batch rows continuing from the prior capture. A value near zero
+throughout training indicates insufficient consecutive anchors for this mode.

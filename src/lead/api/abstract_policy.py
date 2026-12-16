@@ -78,6 +78,12 @@ class AbstractPolicy(nn.Module, abc.ABC, Generic[BatchT, PredictionT]):
         """
         return batch
 
+    def prepare_training_history(self, batch: BatchT) -> None:
+        """Attach detached state from earlier batches before the compiled forward."""
+
+    def update_training_history(self, batch: BatchT, predictions: PredictionT) -> None:
+        """Remember state from a real training step, excluding profiling passes."""
+
     @abc.abstractmethod
     def compute_loss(
         self,

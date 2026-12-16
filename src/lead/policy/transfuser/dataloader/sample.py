@@ -160,6 +160,7 @@ class TransfuserForwardBatch(TypedDict, total=False):
     history_states: Float32[torch.Tensor, "b num_states state_dim"]
     history_lidar: Float32[torch.Tensor, "b num_rigs 1 bev_h bev_w"]
     history_sensor_mask: Bool[torch.Tensor, "b num_rigs"]
+    history_continues: Bool[torch.Tensor, " b"]
     history_bev_features: Float32[torch.Tensor, "b num_rigs pooled_dim"]
     scene_features: Float32[torch.Tensor, "b num_captures pooled_dim"]
     history_rgb: UInt8[torch.Tensor, "b num_rigs 3 rgb_h rgb_w"]

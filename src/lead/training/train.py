@@ -239,8 +239,8 @@ class LeadLightningModule(pl.LightningModule):
     def train_dataloader(self) -> DataLoader:
         """Build the training DataLoader over the 123D CARLA scenes.
 
-        Lightning wraps the loader in a ``DistributedSampler`` (preserving
-        shuffle and drop_last) when training on multiple GPUs.
+        Lightning supplies the default distributed sampler. A policy can
+        instead supply a rank-local distributed sampler for ordered training.
 
         Returns:
             The training DataLoader.
@@ -255,11 +255,17 @@ class LeadLightningModule(pl.LightningModule):
             * self.config.training.data.workers_per_cpu_core
         )
         self._num_workers = num_workers
+        batch_size = (
+            self.config.training.optimization.batch_size // self.trainer.world_size
+        )
+        sampler = dataset.training_sampler(
+            batch_size, self.trainer.world_size, self.global_rank
+        )
         return DataLoader(
             dataset,
-            batch_size=self.config.training.optimization.batch_size
-            // self.trainer.world_size,
-            shuffle=True,
+            batch_size=batch_size,
+            sampler=sampler,
+            shuffle=sampler is None,
             drop_last=True,
             collate_fn=getattr(dataset, "collate_fn", None),
             num_workers=num_workers,
@@ -510,6 +516,7 @@ class LeadLightningModule(pl.LightningModule):
             for value in batch.values():
                 if isinstance(value, torch.Tensor):
                     value.record_stream(compute_stream)
+        self._raw_model.prepare_training_history(batch)
         if self._flops_per_batch == 0:
             self._measure_flops_per_batch(batch)
 
@@ -531,6 +538,7 @@ class LeadLightningModule(pl.LightningModule):
         # stay outside the compiled graph.
         batch = self._raw_model.augment_batch(batch)
         predictions = self.model(batch)
+        self._raw_model.update_training_history(batch, predictions)
         losses, extra_metrics = self.model.compute_loss(predictions, batch)
 
         total_loss = torch.zeros(1, device=self.device)

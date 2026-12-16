@@ -49,6 +49,7 @@ def build_driving_history(
     lead_config: LeadConfig,
     *,
     num_windows: int = 1,
+    replay_sensors: bool = True,
 ) -> TransfuserOutputs:
     """Left-pad completed transitions and normalize just like the planner."""
     config = lead_config.policy.transfuser
@@ -89,7 +90,11 @@ def build_driving_history(
         "history_actions": actions,
         "history_mask": mask,
     }
-    if config.meta_use_scene_context and scene_data.past_cameras is not None:
+    if (
+        replay_sensors
+        and config.meta_use_scene_context
+        and scene_data.past_cameras is not None
+    ):
         result.update(build_scene_history(scene_data, lead_config, length))
     return result
 

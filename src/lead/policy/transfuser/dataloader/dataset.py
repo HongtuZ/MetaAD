@@ -9,6 +9,7 @@ import cv2
 import jaxtyping as jt
 import numpy as np
 import numpy.typing as npt
+from py123d.api.scene.arrow.lazy_scene_sequence import LazySceneSequence
 from py123d.datatypes import EgoStateSE3
 
 from lead.api.abstract_dataset import AbstractPolicyDataset
@@ -16,9 +17,11 @@ from lead.api.driving_meta import DrivingMeta
 from lead.api.py123d_log_api import (
     BOX_ATTRIBUTES_KEY,
     LOCALIZED_EGO_STATE_KEY,
+    NORMAL_SENSOR_VIEW,
+    PERTURBATED_SENSOR_VIEW,
     se3_matrix_to_localized_pose,
 )
-from lead.api.training_sample import SamplePart
+from lead.api.training_sample import PolicyTrainingSample, SamplePart
 from lead.common import constants, geometry
 from lead.config import LeadConfig, TransfuserConfig
 from lead.log_reader import SceneData, SceneLoadingSpec, carla_decoding, view_geometry
@@ -39,6 +42,10 @@ from lead.policy.transfuser.dataloader.sample import (
     SCENE_LABELS,
     TransfuserOutputs,
     TransfuserTrainingSample,
+)
+from lead.policy.transfuser.dataloader.stream_sampler import (
+    DrivingStreamSampler,
+    StreamIndex,
 )
 
 LOG = logging.getLogger(__name__)
@@ -167,6 +174,61 @@ class TransfuserDataset(AbstractPolicyDataset):
         """
         super().__init__(lead_config, scene_loader, lead_config.policy.transfuser)
 
+    @property
+    def _stream_training(self) -> bool:
+        config = self.lead_config.policy.transfuser
+        return bool(
+            config.driving_history_length
+            and config.meta_use_scene_context
+            and config.meta_stream_training
+        )
+
+    def training_sampler(
+        self, batch_size: int, world_size: int, rank: int
+    ) -> DrivingStreamSampler | None:
+        if not self._stream_training:
+            return None
+        training = self.lead_config.training
+        if not training.data.loader_in_order:
+            raise ValueError(
+                "meta_stream_training requires training.data.loader_in_order=true"
+            )
+        scenes = self._scene_loader.scenes
+        if isinstance(scenes, LazySceneSequence):
+            _, logs, times = scenes.anchor_columns()
+        else:
+            logs = np.array([scene.log_name for scene in scenes])
+            times = np.array(
+                [scene.get_timestamp_at_iteration(0).time_us for scene in scenes]
+            )
+        stride = self.lead_config.policy.transfuser.meta_camera_stride
+        return DrivingStreamSampler(
+            self,
+            logs,
+            times,
+            interval_us=stride
+            * round(1e6 / self.lead_config.expert.simulation.carla_fps),
+            perturb_probability=training.data.sensor_perturbation_probability,
+            batch_size=batch_size,
+            world_size=world_size,
+            rank=rank,
+            seed=training.experiment.seed,
+        )
+
+    def __getitem__(self, scene_index: int | StreamIndex) -> PolicyTrainingSample:
+        if isinstance(scene_index, int):
+            return super().__getitem__(scene_index)
+        perturb = (
+            scene_index.perturb
+            and self._scene_loader.has_perturbated_sensor_view(scene_index.scene_id)
+        )
+        sample = self.read_sample(
+            scene_index.scene_id,
+            PERTURBATED_SENSOR_VIEW if perturb else NORMAL_SENSOR_VIEW,
+        )
+        sample.extras["history_continues"] = scene_index.continues
+        return sample
+
     def prepare_read(self) -> None:
         super().prepare_read()
         # Disable threading: the DataLoader already splits across workers.
@@ -216,14 +278,16 @@ class TransfuserDataset(AbstractPolicyDataset):
             # Two disjoint windows supply a positive pair even when a batch
             # contains only one anchor from each log.
             num_windows = 2
+            length = num_windows * config.driving_history_length
             parts["driving_history"] = SamplePart(
-                reads=history_spec(
-                    config, num_windows * config.driving_history_length, use_radars
-                ),
+                reads=SceneLoadingSpec(driving_history_length=length)
+                if self._stream_training
+                else history_spec(config, length, use_radars),
                 builds=partial(
                     build_driving_history,
                     lead_config=lead_config,
                     num_windows=num_windows,
+                    replay_sensors=not self._stream_training,
                 ),
             )
         if use_radars:

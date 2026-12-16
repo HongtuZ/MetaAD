@@ -14,6 +14,8 @@ class TransfuserPlanningConfig(ConfigNode):
     meta_history_length: int = 8  # completed transitions per context window
     meta_latent_dim: int = 32
     meta_use_scene_context: bool = True
+    # Reuse detached BEVs across consecutive batches instead of replaying sensors.
+    meta_stream_training: bool = False
     meta_sensor_dim: int = 64  # projected features from the fused backbone BEV
     meta_scene_loss_weight: float = 1.0
     meta_scenario_loss_weight: float = 0.1

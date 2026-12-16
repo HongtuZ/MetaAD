@@ -54,6 +54,7 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
         self.config = lead_config.policy.transfuser
 
         self.backbone = TransfuserBackbone(lead_config)
+        self._training_bev: torch.Tensor | None = None
 
         if self.config.use_semantic:
             self.semantic_decoder = PerspectiveDecoder(
@@ -113,6 +114,34 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
                 data_config.color_augmentation_probability,
             )
         return batch
+
+    def prepare_training_history(self, batch: TransfuserForwardBatch) -> None:
+        """Reset only rows that crossed a log, timestamp gap or epoch boundary."""
+        if "history_continues" not in batch:
+            return
+        states = batch["history_states"]
+        count = len(self.config.meta_camera_ages(states.shape[1] - 1)) - 1
+        shape = (states.shape[0], count, 4 * self.backbone.num_lidar_features)
+        history = self._training_bev
+        if history is None or history.shape != shape or history.device != states.device:
+            history = states.new_zeros(shape)
+        batch["history_bev_features"] = history.masked_fill(
+            ~batch["history_continues"][:, None, None], 0
+        )
+
+    def update_training_history(
+        self, batch: TransfuserForwardBatch, predictions: Prediction
+    ) -> None:
+        """Keep only pooled, detached inputs to the trainable scene projection."""
+        if "history_continues" in batch:
+            assert predictions.pooled_bev is not None
+            self._training_bev = torch.cat(
+                (
+                    batch["history_bev_features"][:, 1:],
+                    predictions.pooled_bev.detach()[:, None],
+                ),
+                dim=1,
+            )
 
     @staticmethod
     def _pool_bev(bev: torch.Tensor) -> torch.Tensor:
@@ -253,6 +282,10 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
     ) -> tuple[TaskLosses, AuxiliaryLog]:
         loss: TaskLosses = {}
         auxiliary_log = predictions.auxiliary_log
+        if "history_continues" in batch:
+            auxiliary_log["meta/stream_continuation"] = (
+                batch["history_continues"].float().mean()
+            )
         # Semantic segmentation loss
         if self.config.use_semantic:
             assert predictions.semantic is not None
