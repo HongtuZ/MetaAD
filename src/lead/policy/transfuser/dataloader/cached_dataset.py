@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 from torch.utils.data import DistributedSampler
 
-from lead.cache.cache_store import CacheStoreReader, SampleCacheAddress
+from lead.cache.cache_store import CacheStoreReader, SampleCacheAddress, read_manifest
 from lead.policy.transfuser.dataloader.auxiliary import (
     AuxiliaryWindowPool,
     MetaIndex,
@@ -48,6 +48,15 @@ class CachedPosttrainDataset(TransfuserDataset):
             self.logs, self.times = index["logs"], index["times"]
             digest = index_digest(index["names"], self.logs, self.times)
         fp = fingerprint(lead_config, self.cache_finger_print, backbone_sha256)
+        # The cache stores overlapping 4 Hz windows. Validate its own horizon
+        # and all other fingerprint fields before reading older chunks.
+        manifest = read_manifest(root)
+        stored = manifest["cache_finger_print"] if manifest else {}
+        self._stored_steps = int(stored.get("driving_history_length", 0))
+        self._history_steps = c.driving_history_length
+        if 0 < self._stored_steps < self._history_steps:
+            fp["driving_history_length"] = str(self._stored_steps)
+            fp["meta_history_ticks"] = str(self._stored_steps * c.meta_camera_stride)
         self._cache_reader = CacheStoreReader(
             root, fp | {"index_sha256": digest}, max_open_logs=512
         )
@@ -86,7 +95,46 @@ class CachedPosttrainDataset(TransfuserDataset):
         row = self._cache_reader.read(view, log, stamp, fields)
         if row is None:
             raise KeyError(f"Missing posttrain sample {view}/{log}/{stamp}")
+        if self._history_steps > self._stored_steps:
+            self._extend_history(row, view, log, int(stamp))
         return unpack_features(row)
+
+    def _extend_history(self, row, view, log, stamp):
+        """Join adjacent windows at the common state before unpacking BF16."""
+        length, stored = self._history_steps, self._stored_steps
+        if stored <= 0:
+            raise ValueError("Missing cached history length")
+        result = {}
+        for key in CONTEXT:
+            value = row[key]
+            states = key in ("history_states", "scene_features")
+            if len(value) != stored + int(states):
+                raise ValueError(f"Unexpected cached length for {key}")
+            result[key] = np.zeros(
+                (length + int(states), *value.shape[1:]), value.dtype
+            )
+            if states:
+                result[key][-1] = value[-1]
+
+        chunk = row
+        end = length
+        while end:
+            take = min(end, stored)
+            # The newer chunk already supplied the common state. A missing
+            # transition ends the usable suffix, including at a log boundary.
+            mask = chunk["history_mask"][-take:]
+            if not mask.all():
+                take = int(np.argmax(~mask[::-1]))
+            for key in CONTEXT:
+                result[key][end - take : end] = chunk[key][stored - take : stored]
+            end -= take
+            if not end or take < stored:
+                break
+            stamp -= stored * 250_000
+            chunk = self._cache_reader.read(view, log, str(stamp), CONTEXT)
+            if chunk is None:
+                raise KeyError(f"Missing posttrain history {view}/{log}/{stamp}")
+        row.update(result)
 
     def read_sample(self, scene_index, sensor_view):
         start = time.perf_counter()

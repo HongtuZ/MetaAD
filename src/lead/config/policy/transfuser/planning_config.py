@@ -11,7 +11,7 @@ class TransfuserPlanningConfig(ConfigNode):
 
     # Select the context-conditioned variant when planning is enabled.
     use_meta_planning_decoder: bool = False
-    meta_history_length: int = 16  # completed transitions at 4 Hz
+    meta_history_length: int = 32  # 8 seconds of completed transitions at 4 Hz
     meta_aux_tasks: int = 4  # distinct training logs per rank and step
     meta_aux_gap_steps: int = 4  # minimum end-to-start gap at 4 Hz
     meta_latent_dim: int = 32

@@ -13,7 +13,23 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMBA_NUM_THRE
 export PYTHONDONTWRITEBYTECODE=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 root=${BEV_ROOT:-$PY123D_DATA_ROOT/frozen_bev_resnet34_v150_seed0_0030_v1}
 weights=${BEV_WEIGHTS:-$PWD/checkpoints/resnet34_v1.5.0/seed0/model_0030.pth}
-posttrain_root=${POSTTRAIN_ROOT:-$PY123D_DATA_ROOT/meta_posttrain_resnet34_v150_seed0_0030_4hz16_v1}
+history_length=${META_HISTORY_LENGTH:-32}
+if [[ "${RESUME:-0}" == 1 && -z "${META_HISTORY_LENGTH:-}" && -f "${RUN_DIR:-}/config.yaml" ]]; then
+    history_length=$(python -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["policy"]["transfuser"]["meta_history_length"])' "$RUN_DIR/config.yaml")
+fi
+for override in "$@"; do
+    if [[ "$override" == policy.transfuser.meta_history_length=* ]]; then
+        history_length=${override#*=}
+    fi
+done
+[[ "$history_length" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive history length" >&2; exit 2; }
+cache_prefix="$PY123D_DATA_ROOT/meta_posttrain_resnet34_v150_seed0_0030_4hz"
+posttrain_root=${POSTTRAIN_ROOT:-${cache_prefix}${history_length}_v1}
+# Training can extend shorter cached windows. Builders always write to a separate store.
+if [[ "$mode" == posttrain && -z "${POSTTRAIN_ROOT:-}" && "$history_length" -gt 16 &&
+      ! -s "$posttrain_root/manifest.yaml" && -s "${cache_prefix}16_v1/manifest.yaml" ]]; then
+    posttrain_root="${cache_prefix}16_v1"
+fi
 if [[ "$mode" == postcache ]]; then
     ids=""
 elif [[ "$mode" == build ]]; then
@@ -61,7 +77,7 @@ common=(
     "training.data.num_chunks=1"
     "training.data.chunk_index=0"
     "training.data.max_num_scenes=0"
-    "policy.transfuser.meta_history_length=16"
+    "policy.transfuser.meta_history_length=$history_length"
     "policy.transfuser.meta_stream_training=$stream"
     training.data.loader_in_order=true
 )
