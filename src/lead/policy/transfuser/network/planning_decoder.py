@@ -133,13 +133,14 @@ class PlanningDecoder(nn.Module):
             persistent=False,
         )
 
-    def _planning_queries(
+    def _planning_memory(
         self,
-        batch_size: int,
+        context: torch.Tensor,
         data: TransfuserForwardBatch,
         auxiliary_losses: TaskLosses | None,
-    ) -> torch.Tensor:
-        return self.query.repeat(batch_size, 1, 1)
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The base planner consumes the unmodified context."""
+        return context, None
 
     def forward(
         self,
@@ -178,8 +179,14 @@ class PlanningDecoder(nn.Module):
             log=log,
         )
 
-        inputs = self._planning_queries(context_tokens.shape[0], data, auxiliary_losses)
-        queries = self.transformer_decoder(inputs, context_tokens)
+        memory, mask = self._planning_memory(context_tokens, data, auxiliary_losses)
+        inputs = self.query.repeat(memory.shape[0], 1, 1)
+        if mask is None:
+            queries = self.transformer_decoder(inputs, memory)
+        else:
+            queries = self.transformer_decoder(
+                inputs, memory, memory_key_padding_mask=mask
+            )
 
         # Split the queries flexibly based on what we're predicting
         query_idx = 0

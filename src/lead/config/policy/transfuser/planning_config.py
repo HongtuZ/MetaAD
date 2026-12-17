@@ -11,7 +11,9 @@ class TransfuserPlanningConfig(ConfigNode):
 
     # Select the context-conditioned variant when planning is enabled.
     use_meta_planning_decoder: bool = False
-    meta_history_length: int = 8  # completed transitions per context window
+    meta_history_length: int = 16  # completed transitions at 4 Hz
+    meta_aux_tasks: int = 4  # distinct training logs per rank and step
+    meta_aux_gap_steps: int = 4  # minimum end-to-start gap at 4 Hz
     meta_latent_dim: int = 32
     meta_use_scene_context: bool = True
     # Reuse detached BEVs across consecutive batches instead of replaying sensors.
@@ -24,13 +26,28 @@ class TransfuserPlanningConfig(ConfigNode):
 
     @property
     def meta_camera_stride(self) -> int:
-        """Match online observations to the cadence of the logged camera rigs."""
-        return self._root.expert.data_collection.camera_store_freq
+        """Raw simulator ticks between consecutive 4 Hz context states."""
+        if not self.driving_history_length:
+            return self._root.expert.data_collection.camera_store_freq
+        fps = self._root.expert.simulation.carla_fps
+        if fps < 4 or fps % 4:
+            raise ValueError("4 Hz Meta history needs carla_fps divisible by 4")
+        stride = int(fps // 4)
+        if (
+            self.meta_use_scene_context
+            and stride != self._root.expert.data_collection.camera_store_freq
+        ):
+            raise ValueError("Scene context requires camera captures at 4 Hz")
+        return stride
+
+    @property
+    def meta_history_ticks(self) -> int:
+        length = self.driving_history_length
+        return length * self.meta_camera_stride if length else 0
 
     def meta_camera_ages(self, length: int) -> tuple[int, ...]:
-        """Include the last available rig at or before the oldest state."""
-        stride = self.meta_camera_stride
-        return tuple(range(0, length + stride, stride))
+        """Tick offsets for the anchor and each preceding 4 Hz state."""
+        return tuple(i * self.meta_camera_stride for i in range(length + 1))
 
     @overridable_property
     def meta_focal_loss_weight(self) -> float:
@@ -42,7 +59,7 @@ class TransfuserPlanningConfig(ConfigNode):
 
     @property
     def driving_history_length(self) -> int:
-        """Number of past state-action pairs to read or buffer."""
+        """Number of sampled state-action pairs in a single planning window."""
         if not (self.use_planning_decoder and self.use_meta_planning_decoder):
             return 0
         if self.meta_history_length < 1:

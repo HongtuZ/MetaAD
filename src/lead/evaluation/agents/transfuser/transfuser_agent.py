@@ -50,9 +50,10 @@ class TransfuserAgent(AbstractDrivingAgent):
         self.waypoint_tracker = WaypointTracker(self.lead_config)
         self.path_speed_tracker = PathSpeedTracker(self.lead_config)
         self.driving_history: deque[DrivingStep] = deque(
-            maxlen=self.lead_config.policy.transfuser.driving_history_length,
+            maxlen=self.lead_config.policy.transfuser.meta_history_ticks,
         )
         self._previous_observation = None
+        self._last_history_step: int | None = None
         config = self.lead_config.policy.transfuser
         length = config.driving_history_length
         self._bev_ages = (
@@ -82,6 +83,14 @@ class TransfuserAgent(AbstractDrivingAgent):
         """Pair the previous observation with the control actually applied."""
         scene = super().build_scene_data(sensor_data)
         if self.driving_history.maxlen:
+            if (
+                self._last_history_step is not None
+                and self.step != self._last_history_step + 1
+            ):
+                self.driving_history.clear()
+                self._bev_history.clear()
+                self._previous_observation = None
+            self._last_history_step = self.step
             if self._previous_observation is not None:
                 speed, points = self._previous_observation
                 self.driving_history.append(

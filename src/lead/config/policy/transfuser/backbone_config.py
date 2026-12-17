@@ -8,6 +8,10 @@ class TransfuserBackboneConfig(ConfigNode):
 
     # If true freeze the backbone weights during training.
     freeze_backbone: bool = False
+    # An empty path keeps online feature extraction and the original dataset.
+    frozen_bev_cache: str = ""
+    # Complete dual-view LMDB input. Bypass scene enumeration and .pt shards.
+    posttrain_cache: str = ""
     # If true run all normalization layers in fp32 under autocast; if false they
     # follow the autocast dtype.
     norm_layers_in_fp32: bool = True

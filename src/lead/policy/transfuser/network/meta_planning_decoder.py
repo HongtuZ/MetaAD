@@ -43,7 +43,7 @@ def focal_metric_loss(
 
 
 class MetaPlanningDecoder(PlanningDecoder):
-    """The original BEV/radar planner with a learned task-dependent query bias."""
+    """The original queries attend to a single additional context token."""
 
     def __init__(self, input_bev_channels: int, lead_config: LeadConfig) -> None:
         super().__init__(input_bev_channels, lead_config)
@@ -76,8 +76,8 @@ class MetaPlanningDecoder(PlanningDecoder):
             nn.GELU(),
             nn.Linear(hidden, state_dim),
         )
-        # No bias: an empty history leaves the learned queries unchanged.
         self.task_projection = nn.Linear(latent_dim, hidden, bias=False)
+        self.task_token_norm = nn.LayerNorm(hidden)
 
     def build_states(self, data: TransfuserForwardBatch) -> torch.Tensor:
         """Use the latest fused BEV available at each ego tick."""
@@ -85,10 +85,9 @@ class MetaPlanningDecoder(PlanningDecoder):
         if not self.config.meta_use_scene_context:
             return ego
         scene = self.scene_projection(data["scene_features"])
-        # Only the final state can see the current backbone output.
-        past = scene[:, :-1].repeat_interleave(self.config.meta_camera_stride, dim=1)
-        aligned = torch.cat((past, scene[:, -1:]), dim=1)[:, -ego.shape[1] :]
-        return torch.cat((ego, aligned), dim=-1)
+        if scene.shape[:2] != ego.shape[:2]:
+            raise ValueError("Each 4 Hz ego state needs one aligned BEV capture")
+        return torch.cat((ego, scene), dim=-1)
 
     def encode_history(
         self,
@@ -103,6 +102,7 @@ class MetaPlanningDecoder(PlanningDecoder):
         """
         window = self.config.meta_history_length
         transitions = torch.cat((states[:, :-1], actions, states[:, 1:]), dim=-1)
+        transitions = transitions.masked_fill(~valid[..., None], 0)
         z = (
             self.task_context_encoder(transitions)
             .float()
@@ -113,36 +113,42 @@ class MetaPlanningDecoder(PlanningDecoder):
         counts = F.pad(valid, (window, 0)).unfold(1, window, 1).sum(-1)
         return sums / counts.clamp_min(1)[..., None], counts > 0
 
-    def _planning_queries(
+    def _auxiliary_objective(
+        self, data: TransfuserForwardBatch, losses: TaskLosses
+    ) -> None:
+        # Each row is a separate complete clip, including its own initial state.
+        aux: TransfuserForwardBatch = {"history_states": data["aux_states"]}
+        if self.config.meta_use_scene_context:
+            aux["scene_features"] = data["aux_scene_features"]
+        states = self.build_states(aux)
+        actions = data["aux_actions"]
+        valid = data["aux_mask"]
+        z, seen = self.encode_history(states, actions, valid)
+        inputs = torch.cat((states[:, :-1], z[:, :-1], actions), dim=-1)
+        prediction = self.dynamic_decoder(inputs)
+        error = (prediction.float() - states[:, 1:].detach()).square().mean(dim=-1)
+        supervised = valid & seen[:, :-1]
+        losses["loss_meta_dynamic"] = error.masked_fill(
+            ~supervised, 0
+        ).sum() / supervised.sum().clamp_min(1)
+        losses["loss_meta_focal"] = focal_metric_loss(
+            z[:, -1:], data["aux_task_id"], seen[:, -1:]
+        )
+
+    def _planning_memory(
         self,
-        batch_size: int,
+        context: torch.Tensor,
         data: TransfuserForwardBatch,
         auxiliary_losses: TaskLosses | None,
-    ) -> torch.Tensor:
-        states = self.build_states(data)
-        actions = data["history_actions"]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         valid = data["history_mask"]
-        window = self.config.meta_history_length
-        if valid.shape[0] != batch_size or valid.shape[1] not in (window, 2 * window):
-            raise ValueError("Expected one or two context windows per planning sample")
-        task_z, has_context = self.encode_history(states, actions, valid)
-
-        if auxiliary_losses is not None and (self.training or "trajectory_id" in data):
-            # Hold out the predicted transition from its own context.
-            inputs = torch.cat((states[:, :-1], task_z[:, :-1], actions), dim=-1)
-            next_states = self.dynamic_decoder(inputs)
-            # Learned sensor targets must not move toward their own prediction.
-            error = (next_states.float() - states[:, 1:].detach()).square().mean(dim=-1)
-            supervised = valid & has_context[:, :-1]
-            auxiliary_losses["loss_meta_dynamic"] = error.masked_fill(
-                ~supervised, 0
-            ).sum() / supervised.sum().clamp_min(1)
-            # Only compare pooled, disjoint windows. Skip fully padded windows.
-            auxiliary_losses["loss_meta_focal"] = focal_metric_loss(
-                task_z[:, window::window],
-                data["trajectory_id"],
-                has_context[:, window::window],
-            )
+        if valid.shape != (context.shape[0], self.config.meta_history_length):
+            raise ValueError("Expected one context window per planning sample")
+        task_z, has_context = self.encode_history(
+            self.build_states(data), data["history_actions"], valid
+        )
+        if self.training and auxiliary_losses is not None:
+            self._auxiliary_objective(data, auxiliary_losses)
             if self.config.meta_use_scene_context and "scene_targets" in data:
                 # Expert annotations only supervise the latest window. They
                 # never enter the state, transition encoder or planning query.
@@ -168,6 +174,8 @@ class MetaPlanningDecoder(PlanningDecoder):
                     labels >= 0
                 ).sum().clamp_min(1)
 
-        # The planner learns its projection. Only context supervision trains
-        # the encoder (UNICORN Algorithm 1, step 11).
-        return self.query + self.task_projection(task_z[:, -1:].detach())
+        # Preserve the separation between planning and representation gradients.
+        token = self.task_token_norm(self.task_projection(task_z[:, -1:].detach()))
+        memory = torch.cat((context, token.to(context)), dim=1)
+        mask = F.pad(~has_context[:, -1:], (context.shape[1], 0), value=False)
+        return memory, mask

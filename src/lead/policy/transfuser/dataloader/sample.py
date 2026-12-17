@@ -106,12 +106,6 @@ class TransfuserTrainingSample(PolicyTrainingSample):
             The batch, with every float64 tensor narrowed to float32.
         """
         batch = super().collate(samples)
-        if "history_states" in batch:
-            # Encode log names before device transfer, keeping duplicate routes
-            # together without string operations in the compiled model.
-            routes = batch["route_number"]
-            ids = {name: i for i, name in enumerate(dict.fromkeys(routes))}
-            batch["trajectory_id"] = torch.tensor([ids[name] for name in routes])
         return {
             key: value.to(torch.float32)
             if isinstance(value, torch.Tensor) and value.dtype == torch.float64
@@ -161,6 +155,7 @@ class TransfuserForwardBatch(TypedDict, total=False):
     history_lidar: Float32[torch.Tensor, "b num_rigs 1 bev_h bev_w"]
     history_sensor_mask: Bool[torch.Tensor, "b num_rigs"]
     history_continues: Bool[torch.Tensor, " b"]
+    cached_bev: torch.Tensor
     history_bev_features: Float32[torch.Tensor, "b num_rigs pooled_dim"]
     scene_features: Float32[torch.Tensor, "b num_captures pooled_dim"]
     history_rgb: UInt8[torch.Tensor, "b num_rigs 3 rgb_h rgb_w"]
@@ -168,7 +163,13 @@ class TransfuserForwardBatch(TypedDict, total=False):
     active_scenario_id: Int64[torch.Tensor, " b"]
     history_actions: Float32[torch.Tensor, "b t 3"]
     history_mask: Bool[torch.Tensor, "b t"]
-    trajectory_id: Int64[torch.Tensor, " b"]
+    aux_states: Float32[torch.Tensor, "m states ego_dim"]
+    aux_actions: Float32[torch.Tensor, "m t 3"]
+    aux_mask: Bool[torch.Tensor, "m t"]
+    aux_task_id: Int64[torch.Tensor, " m"]
+    aux_rgb: UInt8[torch.Tensor, "m states 3 img_h img_w"]
+    aux_lidar: Float32[torch.Tensor, "m states 1 bev_h bev_w"]
+    aux_scene_features: Float32[torch.Tensor, "m states pooled_dim"]
 
     town: list[str]
     scenario_type: list[str]

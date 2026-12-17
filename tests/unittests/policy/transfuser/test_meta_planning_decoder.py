@@ -56,7 +56,7 @@ def test_history_from_log_excludes_anchor_action_and_left_pads(config, monkeypat
     scene.get_box_detections_se3_at_iteration.return_value = None
     scene.get_traffic_light_detections_at_iteration.return_value = None
     metas, states = [], []
-    for i in range(3):
+    for i in range(11):
         time = Timestamp.from_us(i * 50_000)
         pose = np.eye(4)
         pose[0, 3] = i
@@ -95,29 +95,29 @@ def test_history_from_log_excludes_anchor_action_and_left_pads(config, monkeypat
         [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]]
     )
     spec = SceneLoadingSpec.union(
-        [SceneLoadingSpec(), SceneLoadingSpec(driving_history_length=3)]
+        [SceneLoadingSpec(), SceneLoadingSpec(driving_history_length=15)]
     )
     data = loader.read(0, False, spec)
     c = config.policy.transfuser
     history = build_driving_history(data, config)
     np.testing.assert_array_equal(history["history_mask"], [False, True, True])
-    np.testing.assert_allclose(history["history_actions"][:, 0], [0, 0, 0.1])
+    np.testing.assert_allclose(history["history_actions"][:, 0], [0, 0, 0.5])
     np.testing.assert_allclose(
-        history["history_states"][:, 0], np.arange(4) / c.max_speed_mps
+        history["history_states"][:, 0], np.array([0, 1, 6, 11]) / c.max_speed_mps
     )
     np.testing.assert_allclose(
-        history["history_states"][:, 1], np.array([0, 10, 9, 8]) / 200.0
+        history["history_states"][:, 1], np.array([0, 10, 5, 0]) / 200.0
     )
     config.training.data.read_from_cache_store = False
     dataset = TransfuserDataset(config, loader)
     part = dataset.get_sample_parts()["driving_history"]
-    assert part.reads.driving_history_length == 6
-    assert part.reads.lidar_tick_ages == tuple(range(5, 15))
-    assert part.reads.radar_tick_ages == tuple(range(5, 15))
-    assert part.reads.rgb_tick_ages == (5, 10)
+    assert part.reads.driving_history_length == 15
+    assert part.reads.lidar_tick_ages == tuple(range(5, 20))
+    assert part.reads.radar_tick_ages == tuple(range(5, 20))
+    assert part.reads.rgb_tick_ages == (5, 10, 15)
     data.past_cameras = {}
     training = part.builds(data)
-    np.testing.assert_array_equal(training["history_mask"], [False] * 4 + [True] * 2)
+    np.testing.assert_array_equal(training["history_mask"], [False] * 3)
     np.testing.assert_array_equal(
         training["history_states"][-4:], history["history_states"]
     )
@@ -126,18 +126,18 @@ def test_history_from_log_excludes_anchor_action_and_left_pads(config, monkeypat
         for name in ("a", "b", "a")
     ]
     batch = TransfuserTrainingSample.collate(samples)
-    assert batch["trajectory_id"].tolist() == [0, 1, 0]
+    assert "aux_task_id" not in batch
     assert batch["history_mask"].dtype == torch.bool
     assert batch["history_rgb"].shape == (
         3,
-        2,
+        3,
         3,
         c.final_image_height,
         c.final_image_width,
     )
     assert batch["history_lidar"].shape == (
         3,
-        2,
+        3,
         1,
         c.lidar_height_pixel,
         c.lidar_width_pixel,
@@ -163,7 +163,18 @@ def test_focal_pairs_and_padding():
     assert torch.isfinite(focal_metric_loss(z[:1], ids[:1], valid[:1]))
 
 
-def test_causal_dynamics_and_every_query(config):
+def _aux_data():
+    return dict(
+        aux_states=torch.rand(8, 4, 7),
+        aux_actions=torch.rand(8, 3, 3),
+        aux_mask=torch.ones(8, 3, dtype=torch.bool),
+        aux_task_id=torch.arange(4).repeat_interleave(2),
+        aux_rgb=torch.randint(256, (8, 4, 3, 4, 4), dtype=torch.uint8),
+        aux_lidar=torch.rand(8, 4, 1, 4, 4),
+    )
+
+
+def test_memory_mask_and_independent_causal_auxiliary_objective(config):
     config.policy.transfuser.meta_use_scene_context = False
     decoder = MetaPlanningDecoder(8, config)
     states, actions = torch.randn(2, 4, 7), torch.randn(2, 3, 3)
@@ -172,90 +183,125 @@ def test_causal_dynamics_and_every_query(config):
         history_states=states,
         history_actions=actions,
         history_mask=valid,
-        trajectory_id=torch.arange(2),
+        **_aux_data(),
     )
+    original = torch.randn(2, 9, 16)
     losses = {}
-    queries = decoder._planning_queries(2, data, losses)
-    transitions = torch.cat((states[0, 1:-1], actions[0, 1:], states[0, 2:]), -1)
-    z = decoder.task_context_encoder(transitions)
-    expected = decoder.query[0] + decoder.task_projection(z.mean(0))
-    torch.testing.assert_close(queries[0], expected)
-    torch.testing.assert_close(queries[1], decoder.query[0])
-    # The first valid step has no prior context. Only the second is supervised.
-    prediction = decoder.dynamic_decoder(
-        torch.cat((states[0, 2], z[0], actions[0, 2]), -1)
-    )
+    memory, mask = decoder._planning_memory(original, data, losses)
+    assert memory.shape == (2, 10, 16)
+    torch.testing.assert_close(memory[:, :-1], original)
+    assert not mask[:, :-1].any()
+    assert mask[:, -1].tolist() == [False, True]
+    z, _ = decoder.encode_history(states, actions, valid)
     torch.testing.assert_close(
-        losses["loss_meta_dynamic"], (prediction - states[0, 3]).square().mean()
+        memory[:, -1], decoder.task_token_norm(decoder.task_projection(z[:, -1]))
     )
-    assert losses["loss_meta_focal"].item() == 0  # only one non-empty window
-    original, _ = decoder.encode_history(states, actions, valid)
-    states[:, -1] += 10
-    changed, _ = decoder.encode_history(states, actions, valid)
-    torch.testing.assert_close(original[:, :-1], changed[:, :-1])
-    valid.zero_()
-    decoder._planning_queries(2, data, losses)
-    assert all(loss.item() == 0 for loss in losses.values())
-
-
-def test_window_pairs_and_online_consistency(config):
-    decoder = MetaPlanningDecoder(8, config)
-    states, actions = torch.randn(2, 7, 7), torch.randn(2, 6, 3)
-    valid = torch.ones(2, 6, dtype=torch.bool)
-    valid[0, :2] = False
-    ids = torch.arange(2)
-    losses = {}
-    data = dict(
-        history_states=states,
-        history_actions=actions,
-        history_mask=valid,
-        trajectory_id=ids,
-        scene_features=torch.rand(2, 3, 32),
-    )
-    queries = decoder._planning_queries(2, data, losses)
-    fused = decoder.build_states(data)
-    transitions = torch.cat((fused[:, :-1], actions, fused[:, 1:]), -1)
-    z = decoder.task_context_encoder(transitions)
-    first = torch.stack([z[0, 2], z[1, :3].mean(0)])
-    second = z[:, 3:].mean(1)
-    pooled = torch.stack([first, second], dim=1)
-    expected = focal_metric_loss(pooled, ids, torch.ones(2, 2, dtype=torch.bool))
+    aux = data["aux_states"]
+    controls = data["aux_actions"]
+    pooled, seen = decoder.encode_history(aux, controls, data["aux_mask"])
+    expected = focal_metric_loss(pooled[:, -1:], data["aux_task_id"], seen[:, -1:])
     torch.testing.assert_close(losses["loss_meta_focal"], expected)
-    decoder.eval()
-    online = decoder._planning_queries(
-        2,
-        dict(
-            history_states=states[:, -4:],
-            scene_features=data["scene_features"][:, -2:],
-            history_actions=actions[:, -3:],
-            history_mask=valid[:, -3:],
-        ),
-        {},
+    pred = decoder.dynamic_decoder(
+        torch.cat((aux[:, :-1], pooled[:, :-1], controls), -1)
     )
-    torch.testing.assert_close(queries, online)
     torch.testing.assert_close(
-        queries, decoder.query + decoder.task_projection(second[:, None])
+        losses["loss_meta_dynamic"], (pred[:, 1:] - aux[:, 2:]).square().mean()
+    )
+    aux[:, -1] += 10
+    changed, _ = decoder.encode_history(aux, controls, data["aux_mask"])
+    torch.testing.assert_close(pooled[:, :-1], changed[:, :-1])
+    # Neither the independent targets nor their task IDs enter the planner.
+    data["aux_task_id"] = data["aux_task_id"].roll(1)
+    torch.testing.assert_close(
+        (memory, mask), decoder._planning_memory(original, data, {})
+    )
+    decoder.eval()
+    query = decoder.query.expand(2, -1, -1)
+    result = decoder.transformer_decoder(query, memory, memory_key_padding_mask=mask)
+    baseline = decoder.transformer_decoder(query, original)
+    torch.testing.assert_close(result[1], baseline[1], atol=2e-6, rtol=1e-5)
+    assert not torch.allclose(result[0], baseline[0])
+    states[0, 0] = float("nan")
+    actions[0, 0] += 100
+    torch.testing.assert_close(
+        (memory, mask), decoder._planning_memory(original, data, {})
     )
 
 
-def test_scene_alignment_for_default_two_windows(config):
-    config.policy.transfuser.meta_history_length = 8
-    decoder = MetaPlanningDecoder(8, config)
-    # Capture ages 20, 15, 10, 5 and 0 cover state ages 16 to 0.
-    captures = torch.randn(1, 5, 32)
-    captures[:, 0].zero_()
-    data = dict(history_states=torch.zeros(1, 17, 7), scene_features=captures)
-    scene = decoder.build_states(data)[..., 7:]
-    indices = [0] + [1] * 5 + [2] * 5 + [3] * 5 + [4]
-    torch.testing.assert_close(scene, decoder.scene_projection(captures)[:, indices])
-    assert not scene[:, 0].any()
-    online = decoder.build_states(
-        dict(
-            history_states=data["history_states"][:, -9:],
-            scene_features=captures[:, -3:],
+def test_default_history_stride_and_online_phase(config, monkeypatch):
+    from lead.api.scene_data import DrivingStep, SceneData
+
+    c = config.policy.transfuser
+    c.meta_history_length = 16
+    assert c.meta_history_ticks == 80
+    assert c.meta_camera_ages(16) == tuple(range(0, 81, 5))
+    points = (np.zeros(2),) * 3
+    scene = SceneData(
+        cameras=[],
+        ego_state=Mock(spec=EgoStateSE3),
+        previous_target_point=points[0],
+        target_point=points[1],
+        next_target_point=points[2],
+        past_cameras=None,
+    )
+    monkeypatch.setattr(
+        "lead.policy.transfuser.dataloader.features.carla_forward_speed", lambda _: 0.0
+    )
+    for tick in (0, 4, 5, 7, 80, 83, 137):
+        scene.driving_history = tuple(
+            DrivingStep(i, points, (i, 0, 0)) for i in range(max(0, tick - 80), tick)
         )
+        history = build_driving_history(scene, config)
+        valid = history["history_mask"]
+        assert valid.sum() == min(tick // 5, 16)
+        expected = list(range(tick - 5, max(-1, tick - 81), -5))[::-1]
+        np.testing.assert_array_equal(history["history_actions"][valid, 0], expected)
+        np.testing.assert_allclose(
+            history["history_states"][:-1, 0][valid],
+            np.asarray(expected) / c.max_speed_mps,
+        )
+
+
+def test_auxiliary_pool_spacing_pairs_and_reproducibility():
+    from lead.policy.transfuser.dataloader.auxiliary import AuxiliaryWindowPool
+
+    logs = np.repeat(np.arange(6), 90)
+    times = np.tile(np.arange(90), 6) * 250_000
+    times[40:90] += 250_000
+    pool = AuxiliaryWindowPool(logs, times, 16, 4, 4)
+    copies = AuxiliaryWindowPool(np.tile(logs, 2), np.tile(times, 2), 16, 4, 4)
+    assert len(copies.groups) == len(pool.groups) == 6
+
+    def read(indices):
+        assert len(indices) == 17 and np.unique(logs[indices]).size == 1
+        assert (np.diff(times[indices]) == 250_000).all()
+        return {"frames": indices}
+
+    seed = (42, 3, 0, 17)
+    batch = pool.sample(seed, read)
+    torch.testing.assert_close(batch, pool.sample(seed, read))
+    frames = batch["frames"].numpy()
+    assert not np.array_equal(
+        frames, pool.sample((42, 3, 1, 17), read)["frames"].numpy()
     )
-    torch.testing.assert_close(scene[:, -9:], online[..., 7:])
+    assert len(set(logs[frames[:, 0]])) == 4
+    for a, b in zip(frames[::2], frames[1::2], strict=True):
+        assert logs[a[0]] == logs[b[0]]
+        assert times[b[0]] - times[a[-1]] >= 1_000_000
+    ids = batch["aux_task_id"]
+    pairs = ids[:, None] == ids[None, :]
+    assert pairs.triu(1).sum() == 4
+    assert (~pairs).triu(1).sum() == 24
+    with pytest.raises(ValueError, match="distinct training logs"):
+        AuxiliaryWindowPool(logs[:90], times[:90], 16, 4, 2)
+
+
+def test_scene_alignment_for_one_window(config):
+    decoder = MetaPlanningDecoder(8, config)
+    captures = torch.randn(1, 4, 32)
+    data = dict(history_states=torch.zeros(1, 4, 7), scene_features=captures)
+    scene = decoder.build_states(data)[..., 7:]
+    torch.testing.assert_close(scene, decoder.scene_projection(captures))
 
 
 def test_unicorn_weight_ratio(config):
@@ -299,23 +345,23 @@ def test_policy_losses_and_gradients(config, monkeypatch):
         target_point=torch.rand(2, 2),
         previous_target_point=torch.rand(2, 2),
         next_target_point=torch.rand(2, 2),
-        history_states=torch.rand(2, 7, 7),
-        history_lidar=torch.rand(2, 2, 1, 4, 4),
-        history_rgb=torch.randint(256, (2, 2, 3, 4, 4), dtype=torch.uint8),
-        history_sensor_mask=torch.tensor([[False, True], [True, True]]),
+        history_states=torch.rand(2, 4, 7),
+        history_lidar=torch.rand(2, 3, 1, 4, 4),
+        history_rgb=torch.randint(256, (2, 3, 3, 4, 4), dtype=torch.uint8),
+        history_sensor_mask=torch.tensor([[False, True, True], [True, True, True]]),
         scene_targets=torch.tensor(
             [[1.0, 0.0, 1.0, 0.0, -1.0], [0.0, 1.0, 0.0, 1.0, 1.0]]
         ),
-        history_actions=torch.rand(2, 6, 3),
-        history_mask=torch.ones(2, 6, dtype=torch.bool),
-        trajectory_id=torch.arange(2),
+        history_actions=torch.rand(2, 3, 3),
+        history_mask=torch.ones(2, 3, dtype=torch.bool),
+        **_aux_data(),
         brake=torch.zeros(2),
         target_speed=torch.rand(2),
         route=torch.rand(2, c.num_route_points_prediction, 2),
         future_waypoints=torch.rand(2, c.num_ego_pose_prediction, 2),
     )
     prediction = model(batch)
-    assert model.backbone.calls == [(False, False), (False, False), (True, True)]
+    assert model.backbone.calls == [(False, False)] * 5 + [(True, True)]
     assert model.backbone.norm.num_batches_tracked == 1
     assert not prediction.pooled_bev.requires_grad
     assert "scene_features" not in batch
@@ -353,7 +399,8 @@ def test_policy_losses_and_gradients(config, monkeypatch):
         model.zero_grad(set_to_none=True)
 
     model.eval()
-    del batch["trajectory_id"], batch["scene_targets"], batch["active_scenario_id"]
+    del batch["scene_targets"], batch["active_scenario_id"]
+    batch = {k: v for k, v in batch.items() if not k.startswith("aux_")}
     replay = model(batch)
     assert not replay.planning_losses
     cached = model._past_bev(batch)
@@ -404,7 +451,7 @@ def test_past_raster_is_aligned_to_capture_and_excludes_newer_sweeps(
         return np.array([[1.0, 0.0, 0.0]])
 
     monkeypatch.setattr(features, "accumulate_lidar_points", accumulate)
-    history = features.build_scene_history(scene, config, 6)
+    history = features.build_scene_history(scene, config, 2)
     np.testing.assert_array_equal(history["history_sensor_mask"], [False, True])
     assert np.all(history["history_rgb"][1] == 42)
     assert history["history_lidar"][1].sum() > 0
@@ -413,11 +460,12 @@ def test_past_raster_is_aligned_to_capture_and_excludes_newer_sweeps(
 def test_task_z_changes_with_traffic_without_ego_or_action_changes(config):
     decoder = MetaPlanningDecoder(8, config)
     data = dict(
-        history_states=torch.zeros(4, 7, 7),
-        history_actions=torch.zeros(4, 6, 3),
-        history_mask=torch.ones(4, 6, dtype=torch.bool),
-        scene_features=torch.zeros(4, 3, 32),
-        trajectory_id=torch.arange(4),
+        history_states=torch.zeros(4, 4, 7),
+        history_actions=torch.zeros(4, 3, 3),
+        history_mask=torch.ones(4, 3, dtype=torch.bool),
+        scene_features=torch.zeros(4, 4, 32),
+        aux_scene_features=torch.randn(8, 4, 32),
+        **_aux_data(),
         scene_targets=torch.full((4, 5), -1.0),
         active_scenario_id=torch.full((4,), -1),
     )
@@ -425,18 +473,19 @@ def test_task_z_changes_with_traffic_without_ego_or_action_changes(config):
     data["scene_features"][2, -2, 1] = -0.6
     data["scene_features"][3, -1, 2] = 1
     states = decoder.build_states(data)
-    assert states.shape == (4, 7, 71)
+    assert states.shape == (4, 4, 71)
     z, _ = decoder.encode_history(states, data["history_actions"], data["history_mask"])
     # The anchor image cannot change any earlier state or embedding.
     torch.testing.assert_close(z[0, :-1], z[3, :-1])
     for i in (1, 2, 3):
         assert not torch.allclose(z[0, -1], z[i, -1])
     losses = {}
-    queries = decoder._planning_queries(4, data, losses)
+    context = torch.randn(4, 5, 16)
+    memory = decoder._planning_memory(context, data, losses)
     assert losses["loss_meta_scene"].item() == 0
     assert losses["loss_meta_scenario"].item() == 0
     data["scene_targets"].fill_(1.0)
-    torch.testing.assert_close(queries, decoder._planning_queries(4, data, losses))
+    torch.testing.assert_close(memory, decoder._planning_memory(context, data, losses))
     assert losses["loss_meta_scene"].item() > 0
 
 
@@ -459,13 +508,13 @@ def test_stream_sampler_preserves_order_view_and_shards(config, monkeypatch):
     loader.has_perturbated_sensor_view.return_value = True
     dataset = TransfuserDataset(config, loader)
     part = dataset.get_sample_parts()["driving_history"]
-    assert part.reads == SceneLoadingSpec(driving_history_length=6)
+    assert part.reads == SceneLoadingSpec(driving_history_length=15)
     seen = set()
     for rank in range(2):
         sampler = dataset.training_sampler(3, 2, rank)
-        indices = list(sampler)
+        indices = [draw.anchor for draw in sampler]
         assert len(indices) == len(sampler) == 165
-        assert indices == list(sampler)
+        assert indices == [draw.anchor for draw in sampler]
         assert sum(i.continues for i in indices) > 130
         for i, current in enumerate(indices):
             assert current.scene_id not in seen
@@ -485,17 +534,21 @@ def test_stream_sampler_preserves_order_view_and_shards(config, monkeypatch):
             if consecutive:
                 assert current.perturb == previous.perturb
         sampler.set_epoch(1)
-        assert list(sampler) != indices
+        assert [draw.anchor for draw in sampler] != indices
         sampler.set_epoch(0)
         monkeypatch.setattr(
             dataset,
             "read_sample",
             lambda i, view: TransfuserTrainingSample(extras={"id": i, "view": view}),
         )
+        monkeypatch.setattr(
+            dataset, "_read_aux_window", lambda indices: {"frames": indices}
+        )
         batches = DataLoader(
             dataset, sampler=sampler, batch_size=3, collate_fn=dataset.collate_fn
         )
         for step, batch in enumerate(batches):
+            assert batch["aux_task_id"].tolist() == [0, 0, 1, 1, 2, 2, 3, 3]
             expected = indices[step * 3 : (step + 1) * 3]
             assert batch["id"].tolist() == [i.scene_id for i in expected]
             assert batch["history_continues"].tolist() == [
@@ -522,10 +575,10 @@ def test_stream_reuses_detached_bev_and_resets_individual_rows(config, monkeypat
         target_point=torch.rand(2, 2),
         previous_target_point=torch.rand(2, 2),
         next_target_point=torch.rand(2, 2),
-        history_states=torch.rand(2, 7, 7),
-        history_actions=torch.rand(2, 6, 3),
-        history_mask=torch.ones(2, 6, dtype=torch.bool),
-        trajectory_id=torch.arange(2),
+        history_states=torch.rand(2, 4, 7),
+        history_actions=torch.rand(2, 3, 3),
+        history_mask=torch.ones(2, 3, dtype=torch.bool),
+        **_aux_data(),
         history_continues=torch.zeros(2, dtype=torch.bool),
     )
     model.prepare_training_history(batch)
@@ -537,14 +590,19 @@ def test_stream_reuses_detached_bev_and_resets_individual_rows(config, monkeypat
     model.backbone.calls.clear()
     for step in range(3):
         batch["rgb"].random_(256)
+        batch["history_mask"].fill_(True)
         batch["history_continues"] = torch.tensor([step > 0, step == 1])
         model.prepare_training_history(batch)
         pred = model(batch)
         model.update_training_history(batch, pred)
         outputs.append(pred.pooled_bev)
-    assert len(model.backbone.calls) == 3
+    assert model.backbone.calls == ([(False, False)] * 2 + [(True, True)]) * 3
     past = batch["history_bev_features"]
-    torch.testing.assert_close(past[0], torch.stack([outputs[0][0], outputs[1][0]]))
+    torch.testing.assert_close(past[0, 1:], torch.stack([outputs[0][0], outputs[1][0]]))
+    assert batch["history_mask"].tolist() == [
+        [False, True, True],
+        [False, False, False],
+    ]
     assert not past[1].any()
     assert not past.requires_grad
     torch.testing.assert_close(model._training_bev[:, -1], outputs[-1])
@@ -552,3 +610,41 @@ def test_stream_reuses_detached_bev_and_resets_individual_rows(config, monkeypat
     sum(pred.planning_losses.values()).backward()
     assert model.planning_decoder.scene_projection[0].weight.grad.abs().sum() > 0
     assert model.backbone.norm.weight.grad is None
+
+
+def test_frozen_bev_bypasses_both_backbone_paths(config, monkeypatch):
+    c = config.policy.transfuser
+    c.freeze_backbone = True
+    c.frozen_bev_cache = "test"
+    monkeypatch.setattr(
+        "lead.policy.transfuser.transfuser.TransfuserBackbone", lambda _: _Backbone()
+    )
+    policy = Transfuser(config)
+    policy.prepare_for_training()
+    policy.eval().train()
+    assert not policy.backbone.training
+    assert not any(p.requires_grad for p in policy.backbone.parameters())
+    batch = dict(
+        cached_bev=torch.rand(2, 8, 4, 4).bfloat16(),
+        speed=torch.rand(2),
+        target_point=torch.rand(2, 2),
+        previous_target_point=torch.rand(2, 2),
+        next_target_point=torch.rand(2, 2),
+        scene_features=torch.randn(2, 4, 32),
+        history_states=torch.randn(2, 4, 7),
+        history_actions=torch.randn(2, 3, 3),
+        history_mask=torch.ones(2, 3, dtype=torch.bool),
+        aux_states=torch.randn(8, 4, 7),
+        aux_actions=torch.randn(8, 3, 3),
+        aux_mask=torch.ones(8, 3, dtype=torch.bool),
+        aux_task_id=torch.arange(4).repeat_interleave(2),
+        aux_scene_features=torch.randn(8, 4, 32),
+    )
+    pred = policy(batch)
+    (pred.route.square().mean() + sum(pred.planning_losses.values())).backward()
+    assert not policy.backbone.calls
+    assert policy.planning_decoder.task_projection.weight.grad.norm() > 0
+    assert policy.planning_decoder.task_context_encoder[0].weight.grad.norm() > 0
+    del batch["cached_bev"]
+    with pytest.raises(ValueError, match="Missing cached BEV"):
+        policy(batch)

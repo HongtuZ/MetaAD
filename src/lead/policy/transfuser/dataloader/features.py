@@ -25,15 +25,16 @@ def history_spec(
     config: TransfuserConfig, length: int, use_radars: bool
 ) -> SceneLoadingSpec:
     """Request only past captures. The planner already reads the anchor."""
+    ticks = length * config.meta_camera_stride if length else 0
     if not length or not config.meta_use_scene_context:
-        return SceneLoadingSpec(driving_history_length=length)
+        return SceneLoadingSpec(driving_history_length=ticks)
     ages = config.meta_camera_ages(length)[1:]
 
     def sweep_ages(offsets: tuple[int, ...]) -> tuple[int, ...]:
         return tuple(sorted({age + offset for age in ages for offset in offsets}))
 
     return SceneLoadingSpec(
-        driving_history_length=length,
+        driving_history_length=ticks,
         rgb_tick_ages=ages,
         lidar_tick_ages=sweep_ages(config.past_lidar_tick_ages)
         if not config.LTF
@@ -48,12 +49,11 @@ def build_driving_history(
     scene_data: SceneData,
     lead_config: LeadConfig,
     *,
-    num_windows: int = 1,
     replay_sensors: bool = True,
 ) -> TransfuserOutputs:
     """Left-pad completed transitions and normalize just like the planner."""
     config = lead_config.policy.transfuser
-    length = num_windows * config.driving_history_length
+    length = config.driving_history_length
     states = np.zeros((length + 1, config.meta_ego_state_dim), dtype=np.float32)
     actions = np.zeros((length, 3), dtype=np.float32)
     mask = np.zeros(length, dtype=bool)
@@ -81,7 +81,12 @@ def build_driving_history(
             scene_data.next_target_point,
         ),
     )
-    for age, step in enumerate(reversed(scene_data.driving_history[-length:]), 1):
+    # Sample backwards from the anchor, preserving the phase on every online
+    # tick. The action belongs to the START of each completed interval.
+    stride = config.meta_camera_stride
+    history = scene_data.driving_history
+    for age in range(1, min(length, len(history) // stride) + 1):
+        step = history[-age * stride]
         states[-age - 1] = state(step.speed, step.target_points)
         actions[-age] = step.action
         mask[-age] = True
@@ -96,10 +101,12 @@ def build_driving_history(
         and scene_data.past_cameras is not None
     ):
         result.update(build_scene_history(scene_data, lead_config, length))
+        # A missing capture invalidates all transitions before the gap.
+        mask &= np.logical_and.accumulate(result["history_sensor_mask"][::-1])[::-1]
     return result
 
 
-def _stitch_cameras(cameras: list[Camera]) -> np.ndarray:
+def stitch_cameras(cameras: list[Camera]) -> np.ndarray:
     """Build the same channel-first RGB input at every capture."""
     return np.concatenate([camera.image for camera in cameras], axis=1).transpose(
         2, 0, 1
@@ -122,7 +129,8 @@ def build_camera_features(
     data: TransfuserOutputs = {}
     transfuser_config = lead_config.policy.transfuser
 
-    data["rgb"] = _stitch_cameras(scene_data.cameras)
+    if scene_data.cameras or not transfuser_config.frozen_bev_cache:
+        data["rgb"] = stitch_cameras(scene_data.cameras)
 
     for key in ("previous_target_point", "target_point", "next_target_point"):
         point = getattr(scene_data, key)
@@ -244,7 +252,7 @@ def build_scene_history(
             result["history_lidar"][index] = build_lidar_raster(
                 scene, lead_config, anchor_age=age
             )["rasterized_lidar"]
-        rgb[index] = _stitch_cameras(cameras)
+        rgb[index] = stitch_cameras(cameras)
         mask[index] = True
     return result
 

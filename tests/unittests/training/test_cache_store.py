@@ -147,3 +147,50 @@ def test_check_cache_finger_print_raises_on_a_new_or_dropped_key() -> None:
     manifest = {"tensors": {}, "views": [], "cache_finger_print": {"a": "1"}}
     with pytest.raises(ValueError, match="b"):
         check_cache_finger_print(manifest, {"a": "1", "b": "2"})
+
+
+def test_parent_read_then_new_workers_each_epoch(tmp_path: Path) -> None:
+    """Replicate rank zero reading t-SNE samples between worker generations."""
+    import multiprocessing
+    import os
+
+    from torch.utils.data import DataLoader
+
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("Requires fork")
+    _build_store(tmp_path)
+    reader = CacheStoreReader(tmp_path, _FINGER_PRINT, max_open_logs=2)
+
+    class Samples:
+        def __len__(self):
+            return 6
+
+        def __getitem__(self, i):
+            data = reader.read("normal_view", "Town01_log", "1000", ["town"])
+            assert data["town"] == "Town01"
+            assert reader._owner_pid == os.getpid()
+            return i
+
+    loader = DataLoader(
+        Samples(), batch_size=1, num_workers=2, multiprocessing_context="fork"
+    )
+    for _ in range(3):
+        assert [int(v.item()) for v in loader] == list(range(6))
+        assert reader.read("normal_view", "Town01_log", "1000", ["town"]) == {
+            "town": "Town01"
+        }
+        assert reader._owner_pid == os.getpid()
+    reader.close()
+
+
+def test_stale_lmdb_reopens_once(tmp_path: Path) -> None:
+    _build_store(tmp_path)
+    reader = CacheStoreReader(tmp_path, _FINGER_PRINT)
+    key = ("normal_view", "Town01_log")
+    assert reader.read(*key, "1000", ["town"]) == {"town": "Town01"}
+    assert reader._envs is not None
+    stale = reader._envs[key]
+    stale.close()
+    assert reader.read(*key, "1000", ["town"]) == {"town": "Town01"}
+    assert reader._envs[key] is not stale
+    reader.close()

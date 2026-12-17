@@ -24,10 +24,9 @@ _DEFAULT_RECORDS_PER_TRANSACTION: int = 64
 def open_log_read_env(log_dir: Path, max_readers: int = 2048):
     """Open one log's environment for concurrent, lock-free reading.
 
-    lock=False keeps the environment out of LMDB's reader table, which is what
-    makes an environment inherited across fork() safe to keep using;
-    readahead=False because access is random and readahead would only evict
-    useful pages.
+    Open one handle per process, including after fork. The store is immutable
+    while training, so readers need no writer coordination. Disable readahead
+    because random accesses would evict useful pages.
 
     Args:
         log_dir: The log's environment directory.

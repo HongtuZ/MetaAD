@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections import defaultdict
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
 
 from lead.api.abstract_dataset import NORMAL_SENSOR_VIEW
 from lead.policy.transfuser.dataloader.dataset import TransfuserDataset
-from lead.policy.transfuser.dataloader.sample import TransfuserTrainingSample
+from lead.policy.transfuser.dataloader.sample import (
+    TransfuserForwardBatch,
+    TransfuserTrainingSample,
+)
 from lead.policy.transfuser.network.meta_planning_decoder import MetaPlanningDecoder
 from lead.policy.transfuser.transfuser import Transfuser
 from lead.training.train import LeadLightningModule, main
@@ -29,6 +34,7 @@ CONTEXT_INPUTS = (
     "history_rgb",
     "history_lidar",
     "history_sensor_mask",
+    "scene_features",
 )
 
 
@@ -43,9 +49,12 @@ class MetaPlanningTrainingModule(LeadLightningModule):
 
     def _plot_epoch(self) -> None:
         policy = self._raw_model
-        dataset = self.trainer.train_dataloader.dataset
+        loader = self.trainer.train_dataloader
+        assert loader is not None
+        dataset = loader.dataset
         assert isinstance(policy, Transfuser)
         assert isinstance(dataset, TransfuserDataset)
+        dataset = dataset.with_sensor_history_replay()
         decoder = policy.planning_decoder
         if not isinstance(decoder, MetaPlanningDecoder):
             raise TypeError("Enable policy.transfuser.use_meta_planning_decoder")
@@ -106,6 +115,8 @@ class MetaPlanningTrainingModule(LeadLightningModule):
                         break
         finally:
             policy.train(was_training)
+            # Do not hand the plotter's open LMDBs to next epoch's workers.
+            dataset.close_cache_reader()
 
         if len(labels) != NUM_TRAJECTORIES:
             raise RuntimeError(
@@ -139,17 +150,26 @@ class MetaPlanningTrainingModule(LeadLightningModule):
         window_size: int,
     ) -> torch.Tensor:
         collated = TransfuserTrainingSample.collate(samples)
-        batch = {
-            key: collated[key].to(self.device)
-            for key in CONTEXT_INPUTS
-            if key in collated
-        }
-        if policy.config.meta_use_scene_context:
+        batch = cast(
+            TransfuserForwardBatch,
+            {
+                key: collated[key].to(self.device)
+                for key in CONTEXT_INPUTS
+                if key in collated
+            },
+        )
+        if policy.config.meta_use_scene_context and "scene_features" not in batch:
+            if "history_rgb" not in batch:
+                raise ValueError(
+                    "Task z visualization requires replayed camera history"
+                )
             past = policy._past_bev(batch)
             bev, _ = policy.backbone(batch)
             batch["scene_features"] = torch.cat(
                 (past, policy._pool_bev(bev)[:, None]), dim=1
             )
+        if "history_actions" not in batch or "history_mask" not in batch:
+            raise ValueError("Task z visualization requires a full history window")
         states = decoder.build_states(batch)[:, -(window_size + 1) :]
         actions = batch["history_actions"][:, -window_size:]
         valid = batch["history_mask"][:, -window_size:]
@@ -213,4 +233,8 @@ class MetaPlanningTrainingModule(LeadLightningModule):
 
 
 if __name__ == "__main__":
+    if os.environ.get("LEAD_SAFE_SDPA") == "1":
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        LOG.info("Using Flash/math SDPA for masked MetaPlanning attention")
     main(MetaPlanningTrainingModule)

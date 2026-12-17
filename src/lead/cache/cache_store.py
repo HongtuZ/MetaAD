@@ -3,9 +3,12 @@ addressed as ``<sample_key>/<tensor_name>``."""
 
 import os
 import typing
+from collections import OrderedDict
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TypedDict
+
+import lmdb
 
 from lead.cache.codec import (
     CacheableValue,
@@ -14,9 +17,6 @@ from lead.cache.codec import (
     encode_tensor,
 )
 from lead.cache.lmdb_backend import LmdbCacheWriter, open_log_read_env
-
-if TYPE_CHECKING:
-    import lmdb
 
 __all__ = [
     "CacheManifest",
@@ -121,14 +121,16 @@ def write_manifest(
 class CacheStoreReader:
     """Reads prebuilt sample tensors. Safe to hand to forked DataLoader workers.
 
-    LMDB environments are opened lazily per process and stripped when pickled,
-    since neither the memory map nor the file descriptor survives a fork.
+    Each process opens its own environments. Spawn pickles the dataset,
+    whereas fork inherits the parent's Python objects without pickling.
     """
 
     def __init__(
         self,
         cache_store_root: str | Path,
         cache_finger_print: dict[str, str],
+        *,
+        max_open_logs: int | None = None,
     ) -> None:
         """Open a built store.
 
@@ -136,6 +138,7 @@ class CacheStoreReader:
             cache_store_root: The store's root directory.
             cache_finger_print: The caller's current ``cache_finger_print``,
                 checked against the store's own.
+            max_open_logs: Optional per-worker limit on open (view, log) mappings.
 
         Raises:
             FileNotFoundError: If the store was never built.
@@ -152,7 +155,11 @@ class CacheStoreReader:
         # The names of the cached tensors, as built.
         self.tensor_names: frozenset[str] = frozenset(manifest["tensors"])
         self._sensor_views: list[str] = manifest["views"]
-        self._envs: dict[tuple[str, str], lmdb.Environment] | None = None
+        if max_open_logs is not None and max_open_logs < 1:
+            raise ValueError("max_open_logs must be positive")
+        self._max_open_logs = max_open_logs
+        self._owner_pid = os.getpid()
+        self._envs: OrderedDict[tuple[str, str], lmdb.Environment] | None = None
 
     def has_sensor_view(self, sensor_view: str) -> bool:
         """Whether the store was built with a sensor view.
@@ -192,16 +199,42 @@ class CacheStoreReader:
         Raises:
             KeyError: If the store holds only some of the requested tensors.
         """
+        pid = os.getpid()
+        if self._owner_pid != pid:
+            # A parent can read samples between epochs (e.g. for t-SNE).
+            # Drop inherited handles before opening anything in this worker.
+            self._envs = None
+            self._owner_pid = pid
         if self._envs is None:
-            self._envs = {}
+            self._envs = OrderedDict()
         env_key = (sensor_view, log_name)
         env = self._envs.get(env_key)
         if env is None:
+            if (
+                self._max_open_logs is not None
+                and len(self._envs) >= self._max_open_logs
+            ):
+                _, retired = self._envs.popitem(last=False)
+                retired.close()
             env = open_log_read_env(self._cache_store_root / sensor_view / log_name)
             self._envs[env_key] = env
+        elif self._max_open_logs is not None:
+            self._envs.move_to_end(env_key)
         tensors: dict[str, CacheableValue] = {}
         missing_names: list[str] = []
-        with env.begin() as txn:
+        try:
+            transaction = env.begin()
+        except lmdb.Error as exc:
+            # One fresh open for a stale handle only. Propagate I/O errors,
+            # corrupt data and a failed second attempt to the caller.
+            if "closed/deleted/dropped object" not in str(exc):
+                raise
+            del self._envs[env_key]
+            env.close()
+            env = open_log_read_env(self._cache_store_root / sensor_view / log_name)
+            self._envs[env_key] = env
+            transaction = env.begin()
+        with transaction as txn:
             for name in tensor_names:
                 tensor_blob = txn.get(f"{sample_key}/{name}".encode())
                 if tensor_blob is None:
@@ -224,8 +257,9 @@ class CacheStoreReader:
 
     def close(self) -> None:
         """Release open environments. Idempotent."""
-        for env in (self._envs or {}).values():
-            env.close()
+        if self._owner_pid == os.getpid():
+            for env in (self._envs or {}).values():
+                env.close()
         self._envs = None
 
     def __getstate__(self) -> dict[str, typing.Any]:

@@ -111,6 +111,11 @@ class AbstractPolicyDataset(SizedDataset, abc.ABC):
         """Named config values this dataset's cacheable parts read, stringified."""
         raise NotImplementedError
 
+    def close_cache_reader(self) -> None:
+        """Release this process's LMDB handles. Later reads reopen them lazily."""
+        if self._cache_reader is not None:
+            self._cache_reader.close()
+
     def prepare_read(self) -> None:
         """Per-read worker preparation, run in every data loader worker.
 

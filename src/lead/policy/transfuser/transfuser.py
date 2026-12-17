@@ -55,6 +55,7 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
 
         self.backbone = TransfuserBackbone(lead_config)
         self._training_bev: torch.Tensor | None = None
+        self._training_valid: torch.Tensor | None = None
 
         if self.config.use_semantic:
             self.semantic_decoder = PerspectiveDecoder(
@@ -103,6 +104,12 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
                 lead_config=lead_config,
             )
 
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self.config.freeze_backbone:
+            self.backbone.eval()
+        return self
+
     def augment_batch(self, batch: TransfuserForwardBatch) -> TransfuserForwardBatch:
         """Inherited, see superclass."""
         data_config = self.lead_config.training.data
@@ -120,11 +127,17 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
         if "history_continues" not in batch:
             return
         states = batch["history_states"]
-        count = len(self.config.meta_camera_ages(states.shape[1] - 1)) - 1
+        count = states.shape[1] - 1
         shape = (states.shape[0], count, 4 * self.backbone.num_lidar_features)
         history = self._training_bev
+        valid = self._training_valid
         if history is None or history.shape != shape or history.device != states.device:
             history = states.new_zeros(shape)
+            valid = torch.zeros_like(batch["history_mask"])
+        assert valid is not None
+        batch["history_mask"] = (
+            batch["history_mask"] & valid & batch["history_continues"][:, None]
+        )
         batch["history_bev_features"] = history.masked_fill(
             ~batch["history_continues"][:, None, None], 0
         )
@@ -135,6 +148,10 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
         """Keep only pooled, detached inputs to the trainable scene projection."""
         if "history_continues" in batch:
             assert predictions.pooled_bev is not None
+            valid = batch["history_mask"]
+            self._training_valid = torch.cat(
+                (valid[:, 1:], torch.ones_like(valid[:, :1])), dim=1
+            )
             self._training_bev = torch.cat(
                 (
                     batch["history_bev_features"][:, 1:],
@@ -160,7 +177,7 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
         if "history_rgb" not in batch and not self.training:
             # The first online tick has no cached observations yet.
             states = batch["history_states"]
-            count = len(self.config.meta_camera_ages(states.shape[1] - 1)) - 1
+            count = states.shape[1] - 1
             return states.new_zeros(
                 (states.shape[0], count, 4 * self.backbone.num_lidar_features)
             )
@@ -181,6 +198,28 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
             ~batch["history_sensor_mask"][..., None], 0
         )
 
+    @torch.no_grad()
+    def _auxiliary_bev(self, batch: TransfuserForwardBatch) -> torch.Tensor:
+        """Replay both segments independently, without updating backbone statistics."""
+        rgb = batch["aux_rgb"]
+        lidar = None if self.config.LTF else batch["aux_lidar"].flatten(0, 1)
+        pooled = []
+        was_training = self.backbone.training
+        self.backbone.eval()
+        try:
+            # Bound activation memory independently of the auxiliary pool size.
+            for start in range(0, rgb.size(0) * rgb.size(1), 16):
+                inputs: TransfuserForwardBatch = {
+                    "rgb": rgb.flatten(0, 1)[start : start + 16]
+                }
+                if lidar is not None:
+                    inputs["rasterized_lidar"] = lidar[start : start + 16]
+                bev, _ = self.backbone(inputs)
+                pooled.append(self._pool_bev(bev))
+        finally:
+            self.backbone.train(was_training)
+        return torch.cat(pooled).reshape(rgb.size(0), rgb.size(1), -1)
+
     def forward(self, batch: TransfuserForwardBatch) -> Prediction:
         auxiliary_log: AuxiliaryLog = {}
         planning_losses: TaskLosses = {}
@@ -193,13 +232,34 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
         use_scene = (
             self.config.driving_history_length and self.config.meta_use_scene_context
         )
-        past = self._past_bev(batch) if use_scene else None
-        bev_features, image_features = self.backbone(batch)
         pooled_bev = None
-        if past is not None:
-            pooled_bev = self._pool_bev(bev_features)
-            batch = batch.copy()
-            batch["scene_features"] = torch.cat((past, pooled_bev[:, None]), dim=1)
+        if "cached_bev" in batch:
+            if (
+                not self.config.freeze_backbone
+                or self.config.use_depth
+                or self.config.use_semantic
+            ):
+                raise ValueError(
+                    "Cached BEV requires a frozen backbone and no image heads"
+                )
+            bev_features = batch["cached_bev"].to(
+                dtype=self.lead_config.training.optimization.torch_dtype
+            )
+            image_features = None
+            if use_scene:
+                pooled_bev = batch["scene_features"][:, -1]
+        else:
+            if self.training and self.config.frozen_bev_cache:
+                raise ValueError("Missing cached BEV for training sample")
+            past = self._past_bev(batch) if use_scene else None
+            if use_scene and self.training:
+                batch = batch.copy()
+                batch["aux_scene_features"] = self._auxiliary_bev(batch)
+            bev_features, image_features = self.backbone(batch)
+            if past is not None:
+                pooled_bev = self._pool_bev(bev_features)
+                batch = batch.copy()
+                batch["scene_features"] = torch.cat((past, pooled_bev[:, None]), dim=1)
 
         # Radar detection
         radar_features = radar_predictions = None
@@ -228,6 +288,7 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
 
         # Semantic segmentation forward pass
         if self.config.use_semantic:
+            assert image_features is not None
             pred_semantic = self.semantic_decoder(
                 batch,
                 image_features,
@@ -236,6 +297,7 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
 
         # Depth estimation forward pass
         if self.config.use_depth:
+            assert image_features is not None
             pred_depth = self.depth_decoder(batch, image_features, auxiliary_log)
 
         # Bounding box detection and BEV semantic segmentation forward pass,
@@ -421,10 +483,23 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
         """Build the TransFuser dataset; the cache store is opened per config."""
         from lead.policy.transfuser.dataloader.dataset import TransfuserDataset
 
-        return TransfuserDataset(
+        if self.config.posttrain_cache:
+            from lead.policy.transfuser.dataloader.cached_dataset import (
+                CachedPosttrainDataset,
+            )
+            from lead.policy.transfuser.dataloader.frozen_bev import backbone_digest
+
+            return CachedPosttrainDataset(
+                self.lead_config, backbone_digest(self.backbone)
+            )
+
+        dataset = TransfuserDataset(
             lead_config=self.lead_config,
             scene_loader=self.build_scene_loader(),
         )
+        if dataset.frozen_store is not None:
+            dataset.frozen_store.verify(self.backbone)
+        return dataset
 
     def per_task_loss_weights(self, epoch: int) -> dict[str, float]:
         return self.config.per_task_loss_weights(epoch)
@@ -506,6 +581,8 @@ class Transfuser(AbstractPolicy[TransfuserForwardBatch, "Prediction"]):
         if self.config.norm_layers_in_fp32:
             precision.patch_norm_fp32(self)
         self.backbone.requires_grad_(not self.config.freeze_backbone)
+        if self.config.freeze_backbone:
+            self.backbone.eval()
 
 
 @dataclass

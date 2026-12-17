@@ -3,4 +3,10 @@
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 export NUMBA_NUM_THREADS=1 NUMBA_THREADING_LAYER=workqueue
 
+# Explicit opt-in keeps the default sensor/target store untouched.
+if [[ "${1:-}" == posttrain ]]; then
+    shift
+    exec bash "$(dirname "$0")/frozen_bev.sh" postcache "$@"
+fi
+
 python3 -m lead.training.build_cache training.data.force_cache_rebuild=true "$@"

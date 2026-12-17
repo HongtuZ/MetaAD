@@ -3,7 +3,9 @@ per-part opt-in cache store."""
 
 import logging
 import typing
+from copy import deepcopy
 from functools import partial
+from pathlib import Path
 
 import cv2
 import jaxtyping as jt
@@ -11,6 +13,7 @@ import numpy as np
 import numpy.typing as npt
 from py123d.api.scene.arrow.lazy_scene_sequence import LazySceneSequence
 from py123d.datatypes import EgoStateSE3
+from torch.utils.data import DistributedSampler
 
 from lead.api.abstract_dataset import AbstractPolicyDataset
 from lead.api.driving_meta import DrivingMeta
@@ -27,13 +30,20 @@ from lead.config import LeadConfig, TransfuserConfig
 from lead.log_reader import SceneData, SceneLoadingSpec, carla_decoding, view_geometry
 from lead.log_reader.scene_loader import SceneLoader
 from lead.policy.transfuser.dataloader import route_smoothing
+from lead.policy.transfuser.dataloader.auxiliary import (
+    AuxiliaryWindowPool,
+    MetaIndex,
+    MetaTrainingSampler,
+)
 from lead.policy.transfuser.dataloader.features import (
     build_camera_features,
     build_driving_history,
     build_lidar_raster,
     build_radar_features,
     history_spec,
+    stitch_cameras,
 )
+from lead.policy.transfuser.dataloader.frozen_bev import FrozenBEVStore, signature
 from lead.policy.transfuser.dataloader.label_builders import (
     build_depth_target,
     build_labels,
@@ -173,6 +183,25 @@ class TransfuserDataset(AbstractPolicyDataset):
                 policy (see ``Transfuser.build_scene_loader``).
         """
         super().__init__(lead_config, scene_loader, lead_config.policy.transfuser)
+        self._aux_pool: AuxiliaryWindowPool | None = None
+        self.frozen_store: FrozenBEVStore | None = None
+        c = lead_config.policy.transfuser
+        if c.frozen_bev_cache:
+            if not c.freeze_backbone or c.use_semantic or c.use_depth:
+                raise ValueError(
+                    "Frozen BEV needs freeze_backbone=true and image semantic/depth heads disabled"
+                )
+            if (
+                lead_config.training.data.use_color_augmentation
+                or lead_config.training.experiment.visualize_training
+            ):
+                raise ValueError(
+                    "Disable color augmentation and RGB training visualization for frozen BEV"
+                )
+            self.frozen_store = FrozenBEVStore(
+                Path(c.frozen_bev_cache),
+                signature(lead_config, self.cache_finger_print),
+            )
 
     @property
     def _stream_training(self) -> bool:
@@ -181,41 +210,175 @@ class TransfuserDataset(AbstractPolicyDataset):
             config.driving_history_length
             and config.meta_use_scene_context
             and config.meta_stream_training
+            and not config.frozen_bev_cache
         )
+
+    def with_sensor_history_replay(self) -> "TransfuserDataset":
+        """Read full historical observations for independent analysis windows."""
+        if not self._stream_training:
+            return self
+        config = deepcopy(self.lead_config)
+        config.policy.transfuser.meta_stream_training = False
+        return TransfuserDataset(config, self._scene_loader)
 
     def training_sampler(
         self, batch_size: int, world_size: int, rank: int
-    ) -> DrivingStreamSampler | None:
-        if not self._stream_training:
+    ) -> MetaTrainingSampler | None:
+        config = self.lead_config.policy.transfuser
+        if not config.driving_history_length:
             return None
         training = self.lead_config.training
-        if not training.data.loader_in_order:
+        if self._stream_training and not training.data.loader_in_order:
             raise ValueError(
                 "meta_stream_training requires training.data.loader_in_order=true"
             )
         scenes = self._scene_loader.scenes
         if isinstance(scenes, LazySceneSequence):
-            _, logs, times = scenes.anchor_columns()
+            names, logs, times = scenes.anchor_columns()
+            # Repeated entries for one recording must not become negatives.
+            _, ids = np.unique(names, return_inverse=True)
+            logs = ids[logs]
         else:
             logs = np.array([scene.log_name for scene in scenes])
             times = np.array(
                 [scene.get_timestamp_at_iteration(0).time_us for scene in scenes]
             )
-        stride = self.lead_config.policy.transfuser.meta_camera_stride
-        return DrivingStreamSampler(
-            self,
+        self._aux_pool = AuxiliaryWindowPool(
             logs,
             times,
-            interval_us=stride
-            * round(1e6 / self.lead_config.expert.simulation.carla_fps),
-            perturb_probability=training.data.sensor_perturbation_probability,
-            batch_size=batch_size,
-            world_size=world_size,
-            rank=rank,
-            seed=training.experiment.seed,
+            config.driving_history_length,
+            config.meta_aux_gap_steps,
+            config.meta_aux_tasks,
+        )
+        anchors: DistributedSampler
+        if self._stream_training:
+            anchors = DrivingStreamSampler(
+                self,
+                logs,
+                times,
+                interval_us=250_000,
+                perturb_probability=training.data.sensor_perturbation_probability
+                if training.data.use_sensor_perturbation
+                else 0.0,
+                batch_size=batch_size,
+                world_size=world_size,
+                rank=rank,
+                seed=training.experiment.seed,
+            )
+        else:
+            anchors = DistributedSampler(
+                self, num_replicas=world_size, rank=rank, seed=training.experiment.seed
+            )
+        return MetaTrainingSampler(anchors, batch_size)
+
+    def _cached_rasters(self, indices: np.ndarray) -> np.ndarray | None:
+        reader = self._cache_reader
+        if (
+            reader is None
+            or "lidar_raster" not in self._cached_part_names
+            or not reader.has_sensor_view(NORMAL_SENSOR_VIEW)
+        ):
+            return None
+        rasters = []
+        for index in indices:
+            log, key = self.sample_cache_address(int(index))
+            entry = reader.read(NORMAL_SENSOR_VIEW, log, key, ["rasterized_lidar"])
+            if entry is None:
+                return None
+            rasters.append(entry["rasterized_lidar"])
+        return np.stack(rasters)
+
+    def _read_aux_window(self, indices: np.ndarray) -> dict | None:
+        """Read only normal-view context inputs, never planning labels or future data."""
+        config = self.lead_config.policy.transfuser
+        length = config.driving_history_length
+        spec = SceneLoadingSpec(driving_history_length=config.meta_history_ticks)
+        rasters = None
+        if config.meta_use_scene_context and self.frozen_store is None:
+            if not config.LTF:
+                rasters = self._cached_rasters(indices)
+            if rasters is not None or config.LTF:
+                spec = SceneLoadingSpec(
+                    driving_history_length=config.meta_history_ticks,
+                    rgb_tick_ages=config.meta_camera_ages(length),
+                )
+            else:
+                radars = self.lead_config.expert.sensor_rig.use_radars
+                spec = SceneLoadingSpec.union(
+                    [
+                        history_spec(config, length, radars),
+                        SceneLoadingSpec(
+                            rgb_tick_ages=(0,),
+                            lidar_tick_ages=config.past_lidar_tick_ages,
+                            radar_tick_ages=config.past_radar_tick_ages
+                            if radars and config.merge_radar_into_lidar
+                            else (),
+                        ),
+                    ]
+                )
+        scene = self._scene_loader.read(int(indices[-1]), False, spec)
+        history = build_driving_history(scene, self.lead_config, replay_sensors=False)
+        if not history["history_mask"].all():
+            return None
+        clip = dict(
+            aux_states=history["history_states"],
+            aux_actions=history["history_actions"],
+            aux_mask=history["history_mask"],
+        )
+        if config.meta_use_scene_context and self.frozen_store is not None:
+            log, key = self.sample_cache_address(int(indices[-1]))
+            row = self.frozen_store.lookup(
+                log, NORMAL_SENSOR_VIEW, int(key), length, pooled_only=True
+            )
+            if row["valid_steps"] != length:
+                return None
+            clip["aux_scene_features"] = row["scene_features"]
+        elif config.meta_use_scene_context:
+            past = scene.past_cameras or {}
+            ages = config.meta_camera_ages(length)[1:]
+            if not scene.cameras or any(not past.get(age) for age in ages):
+                return None
+            clip["aux_rgb"] = np.stack(
+                [stitch_cameras(past[age]) for age in reversed(ages)]
+                + [stitch_cameras(scene.cameras)]
+            )
+            if not config.LTF:
+                if rasters is None:
+                    if any(age not in (scene.lidar_sweeps or {}) for age in (0, *ages)):
+                        return None
+                    rasters = np.stack(
+                        [
+                            build_lidar_raster(scene, self.lead_config, anchor_age=age)[
+                                "rasterized_lidar"
+                            ]
+                            for age in reversed((0, *ages))
+                        ]
+                    )
+                clip["aux_lidar"] = rasters
+        return clip
+
+    @property
+    def collate_fn(self) -> typing.Callable:
+        return (
+            self._collate_training if self._aux_pool is not None else super().collate_fn
         )
 
-    def __getitem__(self, scene_index: int | StreamIndex) -> PolicyTrainingSample:
+    def _collate_training(self, samples: list[PolicyTrainingSample]) -> dict:
+        assert self._aux_pool is not None
+        seeds = {sample.extras.pop("_meta_seed") for sample in samples}
+        if len(seeds) != 1:
+            raise ValueError("Inconsistent Meta sampler and loader batch sizes")
+        batch = self.sample_class.collate(samples)
+        batch.update(self._aux_pool.sample(seeds.pop(), self._read_aux_window))
+        return batch
+
+    def __getitem__(
+        self, scene_index: int | StreamIndex | MetaIndex
+    ) -> PolicyTrainingSample:
+        if isinstance(scene_index, MetaIndex):
+            sample = self[scene_index.anchor]
+            sample.extras["_meta_seed"] = scene_index.seed
+            return sample
         if isinstance(scene_index, int):
             return super().__getitem__(scene_index)
         perturb = (
@@ -227,6 +390,24 @@ class TransfuserDataset(AbstractPolicyDataset):
             PERTURBATED_SENSOR_VIEW if perturb else NORMAL_SENSOR_VIEW,
         )
         sample.extras["history_continues"] = scene_index.continues
+        return sample
+
+    def read_sample(self, scene_index: int, sensor_view: str) -> PolicyTrainingSample:
+        sample = super().read_sample(scene_index, sensor_view)
+        if self.frozen_store is None:
+            return sample
+        c = self.lead_config.policy.transfuser
+        log, key = self.sample_cache_address(scene_index)
+        length = c.driving_history_length if c.meta_use_scene_context else 0
+        entry = self.frozen_store.lookup(log, sensor_view, int(key), length)
+        sample.extras["cached_bev"] = entry["cached_bev"]
+        if length:
+            assert (
+                isinstance(sample, TransfuserTrainingSample)
+                and sample.history_mask is not None
+            )
+            sample.history_mask[: length - entry["valid_steps"]] = False
+            sample.extras["scene_features"] = entry["scene_features"]
         return sample
 
     def prepare_read(self) -> None:
@@ -264,7 +445,11 @@ class TransfuserDataset(AbstractPolicyDataset):
 
         parts: dict[str, SamplePart] = {
             "camera_features": SamplePart(
-                reads=SceneLoadingSpec(rgb_tick_ages=config.past_rgb_tick_ages),
+                reads=SceneLoadingSpec(
+                    rgb_tick_ages=()
+                    if config.frozen_bev_cache
+                    else config.past_rgb_tick_ages
+                ),
                 builds=partial(build_camera_features, lead_config=lead_config),
             ),
             "meta_features": SamplePart(
@@ -275,19 +460,17 @@ class TransfuserDataset(AbstractPolicyDataset):
             ),
         }
         if config.driving_history_length:
-            # Two disjoint windows supply a positive pair even when a batch
-            # contains only one anchor from each log.
-            num_windows = 2
-            length = num_windows * config.driving_history_length
+            length = config.driving_history_length
             parts["driving_history"] = SamplePart(
-                reads=SceneLoadingSpec(driving_history_length=length)
-                if self._stream_training
+                reads=SceneLoadingSpec(driving_history_length=config.meta_history_ticks)
+                if self._stream_training or config.frozen_bev_cache
                 else history_spec(config, length, use_radars),
                 builds=partial(
                     build_driving_history,
                     lead_config=lead_config,
-                    num_windows=num_windows,
-                    replay_sensors=not self._stream_training,
+                    replay_sensors=not (
+                        self._stream_training or config.frozen_bev_cache
+                    ),
                 ),
             )
         if use_radars:
@@ -295,7 +478,7 @@ class TransfuserDataset(AbstractPolicyDataset):
                 reads=SceneLoadingSpec(radar_tick_ages=anchor_only),
                 builds=partial(build_radar_features, lead_config=lead_config),
             )
-        if not config.LTF:
+        if not config.LTF and not config.frozen_bev_cache:
             parts["lidar_raster"] = SamplePart(
                 reads=SceneLoadingSpec(
                     lidar_tick_ages=config.past_lidar_tick_ages,
