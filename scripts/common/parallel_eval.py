@@ -41,6 +41,7 @@ LEADERBOARD_FLAGS = {
     "fail2drive": ["--fail2drive"],
 }
 CARLA_BOOT_TIMEOUT = 120
+CARLA_BOOT_ATTEMPTS = 3
 CARLA_POLL_INTERVAL = 2
 
 
@@ -439,6 +440,19 @@ def evaluate_route(
         return process.returncode or 0
 
 
+def boot_with_retry(server: CarlaServer, gpu: int, attempts: int = CARLA_BOOT_ATTEMPTS) -> bool:
+    """Boot the engine, retrying transient startup crashes (RenderThread hangs)."""
+    for attempt in range(1, attempts + 1):
+        server.start()
+        if server.wait_ready():
+            return True
+        LOG.warning(
+            f"[GPU {gpu}] CARLA boot attempt {attempt}/{attempts} failed on port {server.port}."
+        )
+        server.stop()
+    return False
+
+
 def worker(
     gpu: int,
     adapter: int,
@@ -455,8 +469,7 @@ def worker(
     """Own one CARLA server and evaluate routes until the queue is empty."""
     server = CarlaServer(adapter, port, output_dir / "logs" / f"carla_gpu{gpu}.log", cpus)
     try:
-        server.start()
-        if not server.wait_ready():
+        if not boot_with_retry(server, gpu):
             LOG.error(f"[GPU {gpu}] CARLA did not come up on port {port}; worker exits.")
             return
         actual = engine_gpu_index(port, timeout=30)
@@ -486,8 +499,7 @@ def worker(
                     server = CarlaServer(
                         adapter, port, output_dir / "logs" / f"carla_gpu{gpu}.log", cpus
                     )
-                    server.start()
-                    if not server.wait_ready():
+                    if not boot_with_retry(server, gpu):
                         LOG.error(f"[GPU {gpu}] CARLA restart failed; worker exits.")
                         return
                 LOG.info(f"[GPU {gpu}] {route_id} attempt {attempt}/{args.max_attempts}.")
