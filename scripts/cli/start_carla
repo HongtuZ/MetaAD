@@ -13,23 +13,59 @@ if [ "$1" != "" ]; then
 	port=$1
 fi
 
+# second argument selects the Vulkan render adapter for the CARLA server,
+# e.g. "0" or "0,1". Note: the Vulkan adapter order can differ from the
+# nvidia-smi GPU order; scripts/common/parallel_eval.py calibrates the mapping.
+gpu=${2:-${CARLA_GPU:-0}}
+# use the first GPU of the list as the Vulkan render adapter
+graphicsadapter=${gpu%%,*}
+
 streaming_port=$((port + 1))
-if [ "$2" != "" ]; then
-	streaming_port=$2
+
+carla_user=zhouhongtu
+NVIDIA_VISIBLE_DEVICES=$gpu
+NVIDIA_DRIVER_CAPABILITIES=${NVIDIA_DRIVER_CAPABILITIES:-all}
+
+if [ "$(id -u)" -ne 0 ]; then
+	echo "start_carla must be run as root to launch CARLA under '$carla_user' via su." >&2
+	exit 1
+fi
+
+# CARLA needs the Vulkan loader; without it the engine exits silently.
+if ! ldconfig -p 2>/dev/null | grep -q 'libvulkan\.so\.1'; then
+	echo "libvulkan.so.1 not found. Install it first: apt-get install -y libvulkan1" >&2
+	exit 1
+fi
+
+# Locate the NVIDIA Vulkan ICD: distros place it under /usr/share or /etc.
+# An explicit VK_ICD_FILENAMES from the environment takes precedence.
+vk_icd=${VK_ICD_FILENAMES:-}
+if [ -z "$vk_icd" ]; then
+	for candidate in /usr/share/vulkan/icd.d/nvidia_icd.json /etc/vulkan/icd.d/nvidia_icd.json; do
+		if [ -f "$candidate" ]; then
+			vk_icd=$candidate
+			break
+		fi
+	done
+fi
+vk_icd_env=""
+if [ -n "$vk_icd" ]; then
+	vk_icd_env="VK_ICD_FILENAMES=$vk_icd"
 fi
 
 # Restrict Vulkan to the NVIDIA GPU: with an AMD iGPU and Mesa's software
-# lavapipe ICD also installed, -graphicsadapter=0 can otherwise select the
+# lavapipe ICD also installed, -graphicsadapter can otherwise select the
 # wrong device and CARLA renders on the CPU.
 # CARLA_QUALITY_LEVEL=Low trades rendering fidelity for speed.
-VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
-__NV_PRIME_RENDER_OFFLOAD=1 \
-"$carla_root/CarlaUE4.sh" \
+# Launch the server as $carla_user with the selected GPU exposed via
+# NVIDIA_VISIBLE_DEVICES / NVIDIA_DRIVER_CAPABILITIES. Unset DISPLAY so the
+# offscreen renderer does not try to connect to a (possibly absent) X server.
+su -s /bin/bash "$carla_user" -c "export NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES} NVIDIA_DRIVER_CAPABILITIES=${NVIDIA_DRIVER_CAPABILITIES} $vk_icd_env __NV_PRIME_RENDER_OFFLOAD=1; unset DISPLAY WAYLAND_DISPLAY; cd '$carla_root' && ./CarlaUE4.sh \
     -world-port=$port \
     -resx=800 \
     -resy=600 \
     -nosound \
-    -graphicsadapter=0 \
+    -graphicsadapter=$graphicsadapter \
     -carla-streaming-port=$streaming_port \
-    -quality-level="${CARLA_QUALITY_LEVEL:-Epic}" \
-    -RenderOffScreen
+    -quality-level='${CARLA_QUALITY_LEVEL:-Epic}' \
+    -RenderOffScreen"
