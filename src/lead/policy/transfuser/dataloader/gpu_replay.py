@@ -74,7 +74,7 @@ def dimensions(ds, batch, steps, runs):
     h = ds.history
     tasks = 2 * ds.pool.tasks
     shape = {}
-    for k in STATE + TARGETS + CONTEXT:
+    for k in getattr(ds, "state_keys", STATE) + TARGETS + CONTEXT:
         length = n + (h + 1) * runs if k in CONTEXT else n + runs
         shape[k] = ((2, length, *example[k].shape[2:]), example[k].dtype)
     for k in LABELS:
@@ -130,7 +130,7 @@ def pack(ds, plan, arrays, rng, readers=None):
         end = t + n + 1
         if end > len(x["timestamp_us"]):
             raise ValueError("Transition crosses a route boundary")
-        for k in STATE + TARGETS:
+        for k in getattr(ds, "state_keys", STATE) + TARGETS:
             arrays[k][:, f : f + n + 1] = x[k][:, t:end]
         for k in LABELS:
             arrays[k][f : f + n] = x[k][t : t + n]
@@ -172,9 +172,13 @@ def gather(bank, i, offsets):
     windows = context[:, None] + offsets
     batch = {}
     for k in STATE:
+        if k not in bank:
+            continue
         batch[k] = bank[k][views[:, None], pair]
     for k in TARGETS:
         batch[k] = bank[k][views, frames]
+    # Every contiguous run includes its own right endpoint, even at bank boundaries.
+    batch["next_future_waypoints"] = bank["future_waypoints"][views, frames + 1]
     for k in LABELS:
         batch[k] = bank[k][frames]
     for k in CONTEXT:
@@ -302,7 +306,8 @@ class GPUReplay:
         ids = np.fromiter(
             self.sampler, dtype=np.int64, count=len(self.sampler)
         ).reshape(-1, self.batch)
-        chunks = plans(self.ds, ids[: self.limit], self.steps, self.max_runs)
+        self.epoch_ids = ids[: self.limit]
+        chunks = plans(self.ds, self.epoch_ids, self.steps, self.max_runs)
         # A single producer serializes writes to the pinned pages and RNG.
         # Enqueue a replacement only after the consumer has released that slot.
         with (
@@ -340,5 +345,6 @@ class GPUReplay:
                 self.blocks += 1
                 current.wait_event(ready)
                 for i in range(steps):
+                    self.current_views = self.buffers[slot]["views"][i]
                     yield gather(self.buffers[slot], i, self.offsets)
                 enqueue(slot, current.record_event())

@@ -43,6 +43,9 @@ class Replay(Dataset):
         self.meta = json.loads((self.root / "manifest.json").read_text())
         if self.meta["format"] != "lead-rl-1" or history < 1 or not 0 <= perturb <= 1:
             raise ValueError("Unsupported RL cache or history")
+        self.state_keys = tuple(
+            k for k in STATE if not (k == "radar" and self.meta.get("vision_only"))
+        )
         self.history = history
         self.perturb = perturb
         with np.load(self.root / "index.npz", allow_pickle=False) as f:
@@ -123,10 +126,11 @@ class Replay(Dataset):
         x = self.shard(int(self.logs[a]))
         v = int(np.random.rand() < self.perturb)
         row = self.window(x, v, t, 1)
-        for k in STATE:
+        for k in getattr(self, "state_keys", STATE):
             row[k] = x[k][v, t : t + 2].copy()
         for k in TARGETS:
             row[k] = x[k][v, t].copy()
+        row["next_future_waypoints"] = x["future_waypoints"][v, t + 1].copy()
         for k in ("reward", "terminated", "truncated"):
             row[k] = x[k][t]
         return row
@@ -151,8 +155,8 @@ def move(batch, device):
 
 
 def states(batch):
-    current = {k: batch[k][:, 0] for k in STATE}
-    future = {k: batch[k][:, 1] for k in STATE}
+    current = {k: batch[k][:, 0] for k in STATE if k in batch}
+    future = {k: batch[k][:, 1] for k in STATE if k in batch}
     for k in CONTEXT:
         current[k] = batch[k][:, :-1]
         future[k] = batch[k][:, 1:]

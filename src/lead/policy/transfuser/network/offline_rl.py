@@ -54,6 +54,20 @@ def load_actor(root: Path, manifest, history, initial=DEFAULT_INITIAL):
     path = root / "init"
     raw = yaml.safe_load((path / "config.yaml").read_text())
     c = raw["policy"]["transfuser"]
+    vision = manifest.get("vision_only", False)
+    if vision:
+        if (
+            not c["LTF"]
+            or c["use_radar_detection"]
+            or raw["expert"]["sensor_rig"]["use_radars"]
+        ):
+            raise ValueError("Incompatible vision-only sensor configuration")
+        c.update(
+            merge_radar_into_lidar=False,
+            duplicate_radar_near_ego=False,
+            is_pretraining=False,
+            needs_planning_targets=True,
+        )
     c.update(
         use_planning_decoder=True,
         use_meta_planning_decoder=True,
@@ -82,7 +96,17 @@ def load_actor(root: Path, manifest, history, initial=DEFAULT_INITIAL):
     if digest.hexdigest() != manifest["backbone_sha256"]:
         raise ValueError("Cached BEV and policy backbone do not match")
     actor = Actor(cfg)
-    actor.initialization_counts = load_planner_weights(actor, state)
+    if vision and not any(
+        k.startswith(("planning_decoder.", "radar_detector.")) for k in state
+    ):
+        if (
+            hashlib.sha256(Path(initial).read_bytes()).hexdigest()
+            != manifest["initial_sha256"]
+        ):
+            raise ValueError("Unexpected vision pretraining weights")
+        actor.initialization_counts = (0, len(actor.state_dict()))
+    else:
+        actor.initialization_counts = load_planner_weights(actor, state)
     return actor, cfg, state
 
 
@@ -90,16 +114,25 @@ class Actor(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.planning_decoder = MetaPlanningDecoder(512, cfg)
-        self.radar_detector = RadarDetector(512, cfg).requires_grad_(False).eval()
+        self.radar_detector = (
+            RadarDetector(512, cfg).requires_grad_(False).eval()
+            if cfg.policy.transfuser.use_radar_detection
+            else None
+        )
 
     def train(self, mode=True):
         super().train(mode)
-        self.radar_detector.eval()
+        if self.radar_detector is not None:
+            self.radar_detector.eval()
         return self
 
     def forward(self, data):
         bev = data["cached_bev"]
-        features, radar = self.radar_detector(bev, data)
+        features, radar = (
+            self.radar_detector(bev, data)
+            if self.radar_detector is not None
+            else (None, None)
+        )
         aux = {}
         route, wp, speed, _ = self.planning_decoder(
             bev,
@@ -173,19 +206,24 @@ def lower_bound(q, beta):
     return q.mean(-1) - beta * q.std(-1, unbiased=False)
 
 
-def backup(reward, terminated, truncated, q, gamma, beta, bootstrap_truncated=False):
+def waypoint_penalty(action, expert, weight):
+    """ReBRAC divergence averaged over the 8 x 2 coordinates in metres."""
+    return weight * (action.float() - expert.float()).square().mean(dim=(-2, -1))
+
+
+def backup(reward, terminated, truncated, q, gamma, beta, bootstrap_truncated=False, *, penalty=0.0):
     stop = terminated if bootstrap_truncated else terminated | truncated
-    return reward + gamma * lower_bound(q, beta).masked_fill(stop, 0.0)
+    return reward + gamma * (lower_bound(q, beta) - penalty).masked_fill(stop, 0.0)
 
 
-def actor_loss(pred, label, values, alpha):
+def actor_loss(pred, label, values, alpha, bc_weight=1.0):
     bc = F.mse_loss(pred, label)
     magnitude = values.detach().abs().mean()
     if dist.is_initialized() and dist.get_world_size() > 1:
         dist.all_reduce(magnitude)
         magnitude.div_(dist.get_world_size())
     scale = alpha / magnitude.clamp_min(1e-3)
-    return bc - scale * values.mean(), bc
+    return bc_weight * bc - scale * values.mean(), bc
 
 
 @torch.no_grad()

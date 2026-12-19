@@ -26,6 +26,7 @@ from lead.policy.transfuser.network.offline_rl import (
     load_actor,
     lower_bound,
     polyak,
+    waypoint_penalty,
 )
 
 
@@ -45,12 +46,15 @@ def parse():
         seed=42,
         steps=0,
         log_every=50,
+        tsne_every=1,
     ).items():
         p.add_argument("--" + name.replace("_", "-"), type=int, default=default)
     for name, default in dict(
         gamma=0.99,
         beta=1.0,
         alpha=2.5,
+        bc_weight=1.0,
+        critic_bc_weight=0.0,
         tau=0.005,
         noise=0.2,
         noise_clip=0.5,
@@ -77,25 +81,39 @@ def parse():
         action="store_true",
         help="Capture warmed-up learner steps on a side stream",
     )
+    saves = p.add_mutually_exclusive_group()
+    saves.add_argument(
+        "--save-epochs", nargs="+", type=int, metavar="N",
+        help="Only export policy weights at these 1-based epochs, without optimizer state",
+    )
+    saves.add_argument("--latest-only", action="store_true", help="Replace model_latest.pth each epoch and omit optimizer checkpoints")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--bootstrap-truncated", action="store_true")
     p.add_argument("--tsne", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--critic-loss", choices=("mse","huber"), default="mse")
+    p.add_argument("--target-audit", action="store_true")
     a = p.parse_args()
+    if a.save_epochs and any(e < 1 or e > a.epochs for e in a.save_epochs):
+        p.error("--save-epochs must be between 1 and --epochs")
+    if a.target_audit and not a.gpu_replay:
+        p.error("--target-audit requires GPU replay")
     if a.replay_depth is None:
         a.replay_depth = 0 if a.cuda_graphs else 2
     if (
-        min(a.batch, a.epochs, a.delay, a.history, a.log_every) < 1
+        min(a.batch, a.epochs, a.delay, a.history, a.log_every, a.tsne_every) < 1
         or min(
             a.workers,
             a.steps,
             a.warmup,
             a.beta,
             a.alpha,
+            a.bc_weight,
             a.noise,
             a.noise_clip,
             a.aux_weight,
         )
         < 0
+        or not 0 <= a.critic_bc_weight < float("inf")
         or not 0 <= a.gamma <= 1
         or not 0 < a.tau <= 1
     ):
@@ -180,7 +198,7 @@ def main(a, device, rank, world):
     if rank == 0:
         loaded, fresh = actor.initialization_counts
         print(
-            f"Initial weights {a.initial} sha256={a.initial_sha256} loaded planner/radar={loaded} fresh meta={fresh} resume={a.resume}",
+            f"Initial weights {a.initial} sha256={a.initial_sha256} loaded planner/radar={loaded} fresh actor tensors={fresh} resume={a.resume}",
             flush=True,
         )
     actor = actor.to(device).train()
@@ -289,6 +307,8 @@ def main(a, device, rank, world):
         if a.cuda_graphs:
             torch._assert_async(torch.isfinite(norm), "Non-finite gradient norm")
 
+        return norm.detach()
+
     def train_step(b, update, sync_target):
         now, nxt = states(b)
         label = b["future_waypoints"]
@@ -300,7 +320,10 @@ def main(a, device, rank, world):
                 -a.noise_clip, a.noise_clip
             )
         with torch.no_grad():
-            q_next = target_critic(future, proposal + noise)
+            next_action = proposal + noise
+            q_next = target_critic(future, next_action)
+            penalty = waypoint_penalty(next_action, b["next_future_waypoints"], a.critic_bc_weight)
+            stop = b["terminated"] if a.bootstrap_truncated else b["terminated"] | b["truncated"]
             y = backup(
                 b["reward"],
                 b["terminated"],
@@ -309,19 +332,26 @@ def main(a, device, rank, world):
                 a.gamma,
                 a.beta,
                 a.bootstrap_truncated,
+                penalty=penalty,
             )
         optim_q.zero_grad(set_to_none=True)
         q = qnet(state, label)
-        loss_q = F.mse_loss(q, y[:, None].expand_as(q))
+        target = y[:, None].expand_as(q)
+        td_mse = F.mse_loss(q.detach(), target)
+        loss_q = F.huber_loss(q, target, delta=1.0) if a.critic_loss == "huber" else F.mse_loss(q, target)
         loss_q.backward()
-        clip(critic.parameters(), 10.0)
+        grad_q = clip(critic.parameters(), 10.0)
         optim_q.step()
 
         stats = {
             "critic": loss_q.detach(),
+            "td_mse": td_mse,
             "target": y.mean(),
             "q": q.detach().mean(),
             "reward": b["reward"].mean(),
+            "critic_bc_penalty": penalty.masked_fill(stop, 0.0).mean(),
+            "critic_grad_norm": grad_q,
+            "target_abs_max": y.abs().amax(),
         }
         if update:
             optim_a.zero_grad(set_to_none=True)
@@ -329,8 +359,14 @@ def main(a, device, rank, world):
                 pred = policy(now)
             # Backpropagate through Q to the waypoints without updating critic weights.
             critic.requires_grad_(False)
-            values = lower_bound(critic(state, pred[0]), a.beta)
-            objective, bc = actor_loss(pred[0], label, values, a.alpha)
+            policy_q = critic(state, pred[0])
+            values = lower_bound(policy_q, a.beta)
+            # Compare both actions using exactly the same updated critic.
+            with torch.no_grad():
+                dataset_q = critic(state, label)
+                policy_stats = policy_q.detach()
+                dataset_lcb = lower_bound(dataset_q, a.beta)
+            objective, bc = actor_loss(pred[0], label, values, a.alpha, a.bc_weight)
             extra = actor.supervision(pred, b)
             loss_a = objective + a.aux_weight * extra
             loss_a.backward()
@@ -340,6 +376,13 @@ def main(a, device, rank, world):
             polyak(target_actor, actor, a.tau)
             stats.update(
                 actor=loss_a.detach(),
+                q_policy=policy_stats.mean(),
+                q_dataset=dataset_q.mean(),
+                q_advantage=(policy_stats - dataset_q).mean(),
+                q_std_policy=policy_stats.std(-1, unbiased=False).mean(),
+                q_std_dataset=dataset_q.std(-1, unbiased=False).mean(),
+                lcb_dataset=dataset_lcb.mean(),
+                lcb_advantage=(values.detach() - dataset_lcb).mean(),
                 bc=bc.detach(),
                 lcb=values.detach().mean(),
                 aux=extra.detach(),
@@ -347,6 +390,8 @@ def main(a, device, rank, world):
         if sync_target:
             polyak(target_critic, critic, a.tau)
 
+        if a.target_audit:
+            stats["_audit"] = torch.stack((y, q.detach().mean(-1), b["reward"], penalty.masked_fill(stop,0)),dim=1)
         return stats
 
     runner = None
@@ -356,6 +401,9 @@ def main(a, device, rank, world):
         prepare_optimizers(optim_a, optim_q)
         runner = GraphSteps(train_step, rank)
 
+    if a.target_audit:
+        from rl_target_audit import write_audit
+        audit = torch.empty((len(loader), a.batch, 5), device=device)
     started = time.monotonic()
     for epoch in range(start_epoch, a.epochs):
         sampler.set_epoch(epoch)
@@ -372,7 +420,14 @@ def main(a, device, rank, world):
                 stats = runner(b, update)
             else:
                 stats = train_step(b, update, sync_target)
+            if a.target_audit:
+                # GraphSteps returns a reusable dictionary. Never pop its captured tensors.
+                audit[it-1,:,:4].copy_(stats["_audit"])
+                audit[it-1,:,4].copy_(loader.current_views)
             if it == 1 or step % a.log_every == 0 or it == len(loader) or it == a.steps:
+                stats = {k:v for k,v in stats.items() if k != "_audit"}
+                maximum = stats["target_abs_max"].clone()
+                dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
                 vals = torch.stack(list(stats.values()))
                 dist.all_reduce(vals)
                 if rank == 0:
@@ -382,6 +437,7 @@ def main(a, device, rank, world):
                         elapsed=round(time.monotonic() - started, 2),
                         **dict(zip(stats, (vals / world).tolist(), strict=True)),
                     )
+                    record["target_abs_max"] = maximum.item()
                     if runner is not None:
                         record.update(graph_replays=runner.replays)
                     if a.gpu_replay:
@@ -397,23 +453,29 @@ def main(a, device, rank, world):
                         f.write(json.dumps(record) + "\n")
             if a.steps and it >= a.steps:
                 break
-        if rank == 0:
+        if a.target_audit:
+            write_audit(audit[:it], loader, epoch + 1, a.output / "target_audit.jsonl")
+        if rank == 0 and (not a.save_epochs or epoch + 1 in a.save_epochs):
             base.update({k: v.detach().cpu() for k, v in actor.state_dict().items()})
-            atomic_save(base, a.output / f"model_{epoch + 1:04d}.pth")
-            atomic_save(
-                dict(
-                    cache=ds.meta,
-                    initial_sha256=a.initial_sha256,
-                    history=a.history,
-                    epoch=epoch + 1,
-                    step=step,
-                    **{k: m.state_dict() for k, m in modules.items()},
-                ),
-                a.output / "rl_state.pth",
-            )
-            if a.tsne:
-                visualize(ds, actor, device, epoch + 1, a.output, a.seed)
+            if a.latest_only:
+                atomic_save(base, a.output / "model_latest.pth")
+            else:
+                atomic_save(base, a.output / f"model_{epoch + 1:04d}.pth")
+            if not a.latest_only and not a.save_epochs:
+                atomic_save(
+                    dict(
+                        cache=ds.meta,
+                        initial_sha256=a.initial_sha256,
+                        history=a.history,
+                        epoch=epoch + 1,
+                        step=step,
+                        **{k: m.state_dict() for k, m in modules.items()},
+                    ),
+                    a.output / "rl_state.pth",
+                )
             print("Saved epoch", epoch + 1, flush=True)
+        if rank == 0 and a.tsne and (epoch + 1) % a.tsne_every == 0:
+            visualize(ds, actor, device, epoch + 1, a.output, a.seed)
         dist.barrier()
 
 

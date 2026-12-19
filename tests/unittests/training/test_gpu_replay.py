@@ -1,5 +1,6 @@
 """Exact replay comparisons with the original sample-by-sample loader."""
 
+import copy
 import os
 from pathlib import Path
 
@@ -53,6 +54,8 @@ def small():
 
 
 def reference(ds, ids, rng):
+    # View selection in this reference must not change the concurrent GPU producer.
+    ds = copy.copy(ds)
     p = ds.perturb
     for row in ids:
         v = rng.random(len(row)) < ds.perturb

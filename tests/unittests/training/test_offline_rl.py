@@ -98,3 +98,34 @@ def test_plain_planner_initialization():
             actor, {k: v for k, v in plain.items() if "wp_decoder" not in k}
         )
     assert load_planner_weights(actor, actor.state_dict()) == (6, 0)
+
+
+def test_rebrac_waypoint_backup():
+    from lead.policy.transfuser.network.offline_rl import waypoint_penalty
+
+    a = torch.zeros(3, 8, 2)
+    expert = torch.full_like(a, 2.0)
+    penalty = waypoint_penalty(a, expert, 0.01)
+    torch.testing.assert_close(penalty, torch.full((3,), 0.04))
+    q = torch.tensor([[1.0, 3.0]]).repeat(3, 1)
+    args = (torch.ones(3), torch.tensor([False, True, False]),
+            torch.tensor([False, False, True]), q, 0.5, 1.0)
+    torch.testing.assert_close(backup(*args, penalty=penalty), torch.tensor([1.48, 1., 1.]))
+    torch.testing.assert_close(backup(*args, True, penalty=penalty), torch.tensor([1.48, 1., 1.48]))
+    torch.testing.assert_close(backup(*args, penalty=penalty * 0), backup(*args))
+
+
+def test_target_audit_retains_signed_extremes():
+    from types import SimpleNamespace
+    from scripts.common.rl_target_audit import summarize
+
+    ds = SimpleNamespace(
+        names=["A", "B"], logs=np.array([0, 1, 1]), times=np.array([7, 8, 9]),
+        meta={"views": ["normal", "perturbed"]},
+    )
+    rows = np.array([[-41., 1., .1, 0., 1], [31., 2., .2, .1, 0], [0., 1., 0., 0., 0]])
+    result = summarize(rows, np.array([2, 0, 1]), ds, 1)
+    assert result["target_p50"] == 0 and result["abs_target_p50"] == 31
+    assert result["abs_over_30"] == 2
+    worst = result["extremes"][0]
+    assert (worst["route"], worst["timestamp_us"], worst["view"], worst["target"]) == ("B",9,"perturbed",-41.)

@@ -22,7 +22,10 @@ def verify(i):
     n = len(ids)
     path = root / "routes" / (name + ".npy")
     x = np.load(path, mmap_mode="r", allow_pickle=False)
-    check(x.dtype == dtype(n) and x.shape == (), name)
+    expected = dtype(n)
+    if vision_only:
+        expected = np.dtype([d for d in expected.descr if d[0] != "radar"])
+    check(x.dtype == expected and x.shape == (), name)
     check(
         np.array_equal(x["state_index"], ids)
         and np.array_equal(x["timestamp_us"], times[ids]),
@@ -53,6 +56,8 @@ def verify(i):
     )
     check(not x["history_mask"][:, 0].any() and x["history_mask"][:, 1:].all(), name)
     for k in FIELDS:
+        if vision_only and k == "radar":
+            continue
         v = x[k]
         if v.dtype.kind == "f":
             check(np.isfinite(v).all(), (name, k))
@@ -71,13 +76,14 @@ def verify(i):
 
 
 def main():
-    global root, names, groups, times, routes
+    global root, names, groups, times, routes, vision_only
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=16)
     args = parser.parse_args()
     root = args.root
     meta = json.loads((root / "manifest.json").read_text())
+    vision_only = meta.get("vision_only", False)
     for filename, key in [
         ("actor.pth", "initial_sha256"),
         ("config.yaml", "config_sha256"),
